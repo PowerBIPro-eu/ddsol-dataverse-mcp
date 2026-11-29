@@ -4,13 +4,25 @@ import { DataverseClient } from "../dataverse-client.js";
 
 // Components of a model-driven app (appmodule): list them, and add or remove them with the
 // unbound AddAppComponents and RemoveAppComponents actions. appmodulecomponent rows cannot be
-// created or deleted directly. Components link to their app through appmoduleidunique; the
-// actions take the appmoduleid. A table is given by its logical name and sent as its
-// EntityDefinitions MetadataId, which is also the objectid of its component (componenttype 1).
+// created or deleted directly.
+//
+// What Dataverse does, checked in a development environment:
+// - An app has a published version and, once it is changed, an unpublished version. Each has
+//   its own appmoduleidunique, and components link to one of them (_appmoduleidunique_value).
+//   The actions and ValidateApp change and check the unpublished version, so components are
+//   read from the version RetrieveUnpublished returns. The actions and ValidateApp take the
+//   appmoduleid, which both versions share.
+// - A table is added by a reference of the table's own type, for example
+//   { "@odata.type": "Microsoft.Dynamics.CRM.zoo_healthcheck", "zoo_healthcheckid": <MetadataId> }.
+//   A reference of type Microsoft.Dynamics.CRM.entity adds the base "entity" table whatever
+//   entityid it carries. The component's objectid is the table's MetadataId (componenttype 1).
+// - Views and forms use the references from the Microsoft documentation (savedquery,
+//   systemform); charts, site maps and business process flows the same pattern. Every change is
+//   checked against the app's components afterwards.
 
-/** The component kinds the add and remove tools accept: componenttype and the entity reference sent to the action. */
+/** The component kinds the add and remove tools accept, with their appmodulecomponent componenttype. */
 export const APP_COMPONENT_KINDS = {
-  tables: { label: "Table", componentType: 1, entityType: "entity", key: "entityid" },
+  tables: { label: "Table", componentType: 1 },
   views: { label: "View", componentType: 26, entityType: "savedquery", key: "savedqueryid" },
   businessProcessFlows: { label: "Business process flow", componentType: 29, entityType: "workflow", key: "workflowid" },
   charts: { label: "Chart", componentType: 59, entityType: "savedqueryvisualization", key: "savedqueryvisualizationid" },
@@ -21,7 +33,7 @@ export const APP_COMPONENT_KINDS = {
 type ComponentKind = keyof typeof APP_COMPONENT_KINDS;
 const COMPONENT_KINDS = Object.keys(APP_COMPONENT_KINDS) as ComponentKind[];
 
-/** How list results name a component of each componenttype; other types are listed by ID only. */
+/** How components of each componenttype are named; other types are listed by ID only. */
 const NAME_LOOKUPS: Record<number, { entitySet: string; idField: string; columns: string[]; describe: (row: any) => Record<string, unknown> }> = {
   1: { entitySet: "entities", idField: "entityid", columns: ["logicalname"], describe: (row) => ({ logicalName: row.logicalname }) },
   26: { entitySet: "savedqueries", idField: "savedqueryid", columns: ["name", "returnedtypecode"], describe: (row) => ({ name: row.name, table: row.returnedtypecode }) },
@@ -32,6 +44,7 @@ const NAME_LOOKUPS: Record<number, { entitySet: string; idField: string; columns
 };
 
 const TYPE_NAMES: Record<number, string> = { 1: "Entities", 26: "Views", 29: "Business Process Flows", 59: "Charts", 60: "Forms", 62: "Sitemap" };
+const SINGULAR_TYPE_NAMES: Record<number, string> = { 1: "table", 26: "view", 29: "business process flow", 59: "chart", 60: "form", 62: "site map" };
 const FORMATTED_VALUES = 'odata.include-annotations="OData.Community.Display.V1.FormattedValue"';
 const IDS_PER_LOOKUP = 25;
 const APP_COLUMNS = "appmoduleid,appmoduleidunique,uniquename,name";
@@ -46,7 +59,7 @@ const appSelectorShape = {
 
 const componentShape = {
   tables: z.array(z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/, "Use a table logical name.").max(128)).min(1).max(100).optional()
-    .describe("Table logical names, for example [\"zoo_healthcheck\"]. Each is resolved to its MetadataId. A table added without forms or views shows all of them."),
+    .describe("Table logical names, for example [\"zoo_healthcheck\"]. A table added without forms or views shows all of them."),
   forms: guidListSchema.describe("formid values of systemforms: main, quick create and quick view forms, and dashboards"),
   views: guidListSchema.describe("savedqueryid values of system views"),
   charts: guidListSchema.describe("savedqueryvisualizationid values of system charts"),
@@ -56,11 +69,14 @@ const componentShape = {
 
 export interface AppModule {
   appId: string;
-  appUniqueId: string;
   uniqueName: string;
   name: string;
-  /** False for an app that was saved but never published. */
-  published: boolean;
+  /** appmoduleidunique of the version the components are read from: the unpublished one when it exists. */
+  appUniqueId: string;
+  /** appmoduleidunique of the published version, when there is one. */
+  publishedAppUniqueId?: string;
+  hasPublishedVersion: boolean;
+  hasUnpublishedVersion: boolean;
 }
 
 export interface AppComponent {
@@ -74,8 +90,9 @@ export interface AppComponent {
 interface RequestedComponent {
   kind: ComponentKind;
   objectId: string;
-  /** For tables: the logical name. */
+  /** Tables only. */
   logicalName?: string;
+  primaryIdAttribute?: string;
 }
 
 export interface RequiredAppComponent {
@@ -98,19 +115,18 @@ export interface AppValidation {
   }[];
 }
 
-const SINGULAR_TYPE_NAMES: Record<number, string> = { 1: "table", 26: "view", 29: "business process flow", 59: "chart", 60: "form", 62: "site map" };
-
 function escapeLiteral(value: string): string {
   return value.replace(/'/g, "''");
 }
 
-function toAppModule(row: any, published: boolean): AppModule {
-  return { appId: row.appmoduleid, appUniqueId: row.appmoduleidunique, uniqueName: row.uniquename, name: row.name, published };
+function sameId(a: string | undefined, b: string | undefined): boolean {
+  return !!a && !!b && a.toLowerCase() === b.toLowerCase();
 }
 
 /**
- * Finds an app by unique name or appmoduleid. Published apps are found with a plain query; an
- * app that was saved but never published only through RetrieveUnpublishedMultiple.
+ * Finds an app by unique name or appmoduleid, with the versions its components can be read
+ * from. A published app is found with a plain query; an app that was saved but never published
+ * only through RetrieveUnpublishedMultiple.
  */
 export async function resolveApp(client: DataverseClient, selector: { appId?: string; appUniqueName?: string }): Promise<AppModule> {
   const { appId, appUniqueName } = selector;
@@ -118,18 +134,33 @@ export async function resolveApp(client: DataverseClient, selector: { appId?: st
     throw new Error("Give exactly one of appUniqueName or appId.");
   }
   const filter = appId ? `appmoduleid eq ${appId}` : `uniquename eq '${escapeLiteral(appUniqueName!)}'`;
-  const published = await client.get(`appmodules?$select=${APP_COLUMNS}&$filter=${encodeURIComponent(filter)}`);
-  if (published?.value?.[0]) {
-    return toAppModule(published.value[0], true);
+  const published = (await client.get(`appmodules?$select=${APP_COLUMNS}&$filter=${encodeURIComponent(filter)}`))?.value?.[0];
+  if (published) {
+    const unpublished = await client.get(`appmodules(${published.appmoduleid})/Microsoft.Dynamics.CRM.RetrieveUnpublished()?$select=appmoduleidunique,componentstate`);
+    const current = unpublished?.appmoduleidunique ?? published.appmoduleidunique;
+    return {
+      appId: published.appmoduleid,
+      uniqueName: published.uniquename,
+      name: published.name,
+      appUniqueId: current,
+      publishedAppUniqueId: published.appmoduleidunique,
+      hasPublishedVersion: true,
+      hasUnpublishedVersion: !sameId(current, published.appmoduleidunique)
+    };
   }
 
-  const matches = (row: any) => appId
-    ? String(row.appmoduleid ?? "").toLowerCase() === appId.toLowerCase()
-    : String(row.uniquename ?? "").toLowerCase() === appUniqueName!.toLowerCase();
+  const matches = (row: any) => appId ? sameId(row.appmoduleid, appId) : sameId(row.uniquename, appUniqueName);
   const unpublished = await client.get(`appmodules/Microsoft.Dynamics.CRM.RetrieveUnpublishedMultiple()?$select=${APP_COLUMNS}`);
   const draft = (unpublished?.value ?? []).find(matches);
   if (draft) {
-    return toAppModule(draft, false);
+    return {
+      appId: draft.appmoduleid,
+      uniqueName: draft.uniquename,
+      name: draft.name,
+      appUniqueId: draft.appmoduleidunique,
+      hasPublishedVersion: false,
+      hasUnpublishedVersion: true
+    };
   }
 
   const all = await client.get("appmodules?$select=uniquename,name").catch(() => undefined);
@@ -140,9 +171,9 @@ export async function resolveApp(client: DataverseClient, selector: { appId?: st
   );
 }
 
-/** The app's appmodulecomponent rows, with names where the component type is known. */
-export async function readAppComponents(client: DataverseClient, app: AppModule): Promise<AppComponent[]> {
-  const filter = encodeURIComponent(`_appmoduleidunique_value eq ${app.appUniqueId}`);
+/** The appmodulecomponent rows of one app version, with names where the component type is known. */
+export async function readAppComponents(client: DataverseClient, appUniqueId: string): Promise<AppComponent[]> {
+  const filter = encodeURIComponent(`_appmoduleidunique_value eq ${appUniqueId}`);
   const response = await client.get(
     `appmodulecomponents?$select=appmodulecomponentid,componenttype,objectid,isdefault,rootcomponentbehavior&$filter=${filter}`,
     undefined,
@@ -151,7 +182,7 @@ export async function readAppComponents(client: DataverseClient, app: AppModule)
   const components: AppComponent[] = (response?.value ?? []).map((row: any) => ({
     componentType: row.componenttype,
     typeName: row["componenttype@OData.Community.Display.V1.FormattedValue"] ?? TYPE_NAMES[row.componenttype] ?? `componenttype ${row.componenttype}`,
-    objectId: row.objectid,
+    objectId: String(row.objectid ?? "").toLowerCase(),
     appModuleComponentId: row.appmodulecomponentid,
     ...(row.isdefault !== undefined && row.isdefault !== null && { isDefault: row.isdefault }),
     ...(row.rootcomponentbehavior !== undefined && row.rootcomponentbehavior !== null && { rootComponentBehavior: row.rootcomponentbehavior })
@@ -170,7 +201,7 @@ async function nameComponents(client: DataverseClient, components: AppComponent[
       try {
         const rows = await client.get(`${lookup.entitySet}?$select=${[lookup.idField, ...lookup.columns].join(",")}&$filter=${encodeURIComponent(filter)}`);
         for (const row of rows?.value ?? []) {
-          const component = chunk.find((candidate) => candidate.objectId.toLowerCase() === String(row[lookup.idField]).toLowerCase());
+          const component = chunk.find((candidate) => sameId(candidate.objectId, String(row[lookup.idField])));
           if (component) {
             Object.assign(component, removeEmpty(lookup.describe(row)));
           }
@@ -186,17 +217,12 @@ function removeEmpty(values: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(values).filter(([, value]) => value !== undefined && value !== null));
 }
 
-/** Resolves the requested components; table logical names become MetadataIds. */
+/** Resolves the requested components; table logical names become MetadataIds and primary keys. */
 async function resolveRequested(client: DataverseClient, params: Partial<Record<ComponentKind, string[]>>): Promise<RequestedComponent[]> {
   const requested: RequestedComponent[] = [];
   for (const kind of COMPONENT_KINDS) {
     for (const value of params[kind] ?? []) {
-      if (kind === "tables") {
-        const logicalName = value.toLowerCase();
-        requested.push({ kind, logicalName, objectId: await tableMetadataId(client, logicalName) });
-      } else {
-        requested.push({ kind, objectId: value.toLowerCase() });
-      }
+      requested.push(kind === "tables" ? { kind, ...await tableMetadata(client, value.toLowerCase()) } : { kind, objectId: value.toLowerCase() });
     }
   }
   if (requested.length === 0) {
@@ -206,18 +232,22 @@ async function resolveRequested(client: DataverseClient, params: Partial<Record<
   return [...unique.values()];
 }
 
-async function tableMetadataId(client: DataverseClient, logicalName: string): Promise<string> {
+async function tableMetadata(client: DataverseClient, logicalName: string): Promise<{ objectId: string; logicalName: string; primaryIdAttribute: string }> {
   let definition: any;
   try {
-    definition = await client.getMetadata(`EntityDefinitions(LogicalName='${escapeLiteral(logicalName)}')?$select=MetadataId,LogicalName`);
+    definition = await client.getMetadata(`EntityDefinitions(LogicalName='${escapeLiteral(logicalName)}')?$select=MetadataId,LogicalName,PrimaryIdAttribute`);
   } catch (error) {
     const message = error instanceof Error ? error.message.split("\n")[0] : String(error);
     throw new Error(`Table '${logicalName}' was not found: ${message}`);
   }
-  if (!definition?.MetadataId) {
+  if (!definition?.MetadataId || !definition?.PrimaryIdAttribute) {
     throw new Error(`Table '${logicalName}' was not found.`);
   }
-  return String(definition.MetadataId).toLowerCase();
+  return {
+    objectId: String(definition.MetadataId).toLowerCase(),
+    logicalName: String(definition.LogicalName ?? logicalName).toLowerCase(),
+    primaryIdAttribute: definition.PrimaryIdAttribute
+  };
 }
 
 function componentKey(componentType: number, objectId: string): string {
@@ -232,16 +262,30 @@ function existingKey(component: AppComponent): string {
   return componentKey(component.componentType, component.objectId);
 }
 
-/** The entity reference AddAppComponents and RemoveAppComponents expect, e.g. { "@odata.type": "Microsoft.Dynamics.CRM.entity", entityid }. */
-export function toEntityReference(component: { kind: ComponentKind; objectId: string }): Record<string, string> {
+/**
+ * The entity reference AddAppComponents and RemoveAppComponents expect. A table is referenced by
+ * its own type and primary key; other components by their record type, e.g.
+ * { "@odata.type": "Microsoft.Dynamics.CRM.systemform", formid }.
+ */
+export function toEntityReference(component: RequestedComponent): Record<string, string> {
   const kind = APP_COMPONENT_KINDS[component.kind];
+  if (!("entityType" in kind)) {
+    if (!component.logicalName || !component.primaryIdAttribute) {
+      throw new Error("A table component needs its logical name and primary key column.");
+    }
+    return { "@odata.type": `Microsoft.Dynamics.CRM.${component.logicalName}`, [component.primaryIdAttribute]: component.objectId };
+  }
   return { "@odata.type": `Microsoft.Dynamics.CRM.${kind.entityType}`, [kind.key]: component.objectId };
 }
 
 function describeRequested(component: RequestedComponent): string {
-  return component.logicalName
-    ? `${APP_COMPONENT_KINDS[component.kind].label} ${component.logicalName}`
-    : `${APP_COMPONENT_KINDS[component.kind].label} ${component.objectId}`;
+  return `${APP_COMPONENT_KINDS[component.kind].label} ${component.logicalName ?? component.objectId}`;
+}
+
+function describeExisting(component: AppComponent): string {
+  const type = SINGULAR_TYPE_NAMES[component.componentType] ?? `componenttype ${component.componentType}`;
+  const name = (component.logicalName ?? component.name) as string | undefined;
+  return name ? `${type} ${name} (${component.objectId})` : `${type} ${component.objectId}`;
 }
 
 function requestedSummary(component: RequestedComponent): Record<string, string> {
@@ -304,7 +348,7 @@ export function describeValidation(validation: AppValidation): string {
   return `ValidateApp (${validation.success ? "passed" : "failed"}):\n${lines.join("\n")}`;
 }
 
-/** Runs the ValidateApp function (a GET) for the app. */
+/** Runs the ValidateApp function (a GET) for the app's unpublished version. */
 export async function validateApp(client: DataverseClient, app: AppModule): Promise<AppValidation> {
   return parseValidation(await client.callFunction("ValidateApp", { AppModuleId: app.appId }));
 }
@@ -316,6 +360,30 @@ function validationBlocksPublish(validation: AppValidation): boolean {
 
 export function appPublishXml(appId: string): string {
   return `<importexportxml><appmodules><appmodule>${appId}</appmodule></appmodules></importexportxml>`;
+}
+
+/** Components of the unpublished version that the published version lacks, and the reverse. */
+async function unpublishedDifferences(client: DataverseClient, app: AppModule, current: AppComponent[]) {
+  if (!app.hasUnpublishedVersion || !app.publishedAppUniqueId) {
+    return undefined;
+  }
+  const published = await readAppComponents(client, app.publishedAppUniqueId);
+  const publishedKeys = new Set(published.map(existingKey));
+  const currentKeys = new Set(current.map(existingKey));
+  return {
+    added: current.filter((component) => !publishedKeys.has(existingKey(component))),
+    removed: published.filter((component) => !currentKeys.has(existingKey(component)))
+  };
+}
+
+function describeDifferences(differences: { added: AppComponent[]; removed: AppComponent[] } | undefined): string | undefined {
+  if (!differences || (differences.added.length === 0 && differences.removed.length === 0)) {
+    return undefined;
+  }
+  const parts = [];
+  if (differences.added.length > 0) parts.push(`added ${differences.added.map(describeExisting).join(", ")}`);
+  if (differences.removed.length > 0) parts.push(`removed ${differences.removed.map(describeExisting).join(", ")}`);
+  return `Not published yet: ${parts.join("; ")}. Users see these changes after the app is published.`;
 }
 
 function textResult(text: string, payload: Record<string, unknown>, isError = false) {
@@ -341,7 +409,7 @@ export function listAppComponentsTool(server: McpServer, client: DataverseClient
     "list_app_components",
     {
       title: "List Model-Driven App Components",
-      description: "Lists the components of a model-driven app (its appmodulecomponent rows): tables with their logical names, forms, views, charts, the site map and business process flows. Read-only. Find the app by unique name or appmoduleid. With validate: true it also runs ValidateApp, which names components the app needs but does not contain, such as a table its site map shows.",
+      description: "Lists the components of a model-driven app as the app designer shows them (the unpublished version when there is one): tables with their logical names, forms, views, charts, the site map and business process flows, and what is not published yet. Read-only. Find the app by unique name or appmoduleid. With validate: true it also runs ValidateApp, which names components the app needs but does not contain, such as a table its site map shows.",
       inputSchema: {
         ...appSelectorShape,
         validate: z.boolean().default(false).describe("Also run ValidateApp (read-only) and report its errors and warnings")
@@ -351,11 +419,17 @@ export function listAppComponentsTool(server: McpServer, client: DataverseClient
     async (params) => {
       try {
         const app = await resolveApp(client, params);
-        const components = await readAppComponents(client, app);
+        const components = await readAppComponents(client, app.appUniqueId);
         const tables = components.filter((component) => component.componentType === 1).map((component) => component.logicalName ?? component.objectId);
         const lines = [`App ${appLabel(app)} has ${components.length} component(s)${tables.length > 0 ? `, including the tables ${tables.join(", ")}` : ""}.` +
-          (app.published ? "" : " The app has never been published.")];
+          (app.hasPublishedVersion ? "" : " The app has never been published.")];
         const payload: Record<string, unknown> = { app, tables, components };
+        const differences = await unpublishedDifferences(client, app, components);
+        const pending = describeDifferences(differences);
+        if (pending) {
+          lines.push(pending);
+          payload.notPublishedYet = differences;
+        }
         if (params.validate) {
           const validation = await validateApp(client, app);
           lines.push(describeValidation(validation));
@@ -372,27 +446,52 @@ export function listAppComponentsTool(server: McpServer, client: DataverseClient
 type ChangeParams = { appId?: string; appUniqueName?: string; validate: boolean; publish: boolean } & Partial<Record<ComponentKind, string[]>>;
 
 async function changeAppComponents(client: DataverseClient, params: ChangeParams, operation: "add" | "remove") {
-  const app = await resolveApp(client, params);
+  const adding = operation === "add";
+  let app = await resolveApp(client, params);
   const requested = await resolveRequested(client, params);
-  const before = new Set((await readAppComponents(client, app)).map(existingKey));
+  const before = await readAppComponents(client, app.appUniqueId);
+  const beforeKeys = new Set(before.map(existingKey));
 
-  const toChange = requested.filter((component) => operation === "add" ? !before.has(requestedKey(component)) : before.has(requestedKey(component)));
+  const toChange = requested.filter((component) => adding !== beforeKeys.has(requestedKey(component)));
   const unchanged = requested.filter((component) => !toChange.includes(component));
+  let after = before;
   if (toChange.length > 0) {
-    await client.callAction(operation === "add" ? "AddAppComponents" : "RemoveAppComponents", {
+    await client.callAction(adding ? "AddAppComponents" : "RemoveAppComponents", {
       AppId: app.appId,
       Components: toChange.map(toEntityReference)
     });
+    // The first change of a published app creates its unpublished version.
+    app = await resolveApp(client, { appId: app.appId });
+    after = await readAppComponents(client, app.appUniqueId);
   }
 
   const lines: string[] = [];
-  const verb = operation === "add" ? "Added" : "Removed";
   lines.push(toChange.length > 0
-    ? `${verb} ${toChange.length} component(s) ${operation === "add" ? "to" : "from"} app ${appLabel(app)}: ${toChange.map(describeRequested).join(", ")}.`
+    ? `${adding ? "Added" : "Removed"} ${toChange.length} component(s) ${adding ? "to" : "from"} app ${appLabel(app)}: ${toChange.map(describeRequested).join(", ")}.`
     : `Nothing to ${operation} in app ${appLabel(app)}.`);
   if (unchanged.length > 0) {
-    lines.push(`${operation === "add" ? "Already in the app" : "Not in the app"}: ${unchanged.map(describeRequested).join(", ")}.`);
+    lines.push(`${adding ? "Already in the app" : "Not in the app"}: ${unchanged.map(describeRequested).join(", ")}.`);
   }
+
+  // Check the change against the components Dataverse now reports.
+  const afterKeys = new Set(after.map(existingKey));
+  const changedKeys = new Set(toChange.map(requestedKey));
+  const notApplied = toChange.filter((component) => adding !== afterKeys.has(requestedKey(component)));
+  const unexpectedlyAdded = after.filter((component) => !beforeKeys.has(existingKey(component)) && !(adding && changedKeys.has(existingKey(component))));
+  const unexpectedlyRemoved = before.filter((component) => !afterKeys.has(existingKey(component)) && !(!adding && changedKeys.has(existingKey(component))));
+  const problems: string[] = [];
+  if (notApplied.length > 0) {
+    problems.push(`Dataverse accepted the request, but the app's components do not show the change for: ${notApplied.map(describeRequested).join(", ")}.`);
+  }
+  if (unexpectedlyAdded.length > 0) {
+    const tables = unexpectedlyAdded.filter((component) => component.componentType === 1 && component.logicalName).map((component) => component.logicalName);
+    problems.push(`Dataverse also added components that were not requested: ${unexpectedlyAdded.map(describeExisting).join(", ")}.` +
+      (tables.length > 0 ? ` Remove them with remove_app_components (tables: ${JSON.stringify(tables)}).` : ""));
+  }
+  if (unexpectedlyRemoved.length > 0) {
+    problems.push(`Dataverse also removed components that were not requested: ${unexpectedlyRemoved.map(describeExisting).join(", ")}.`);
+  }
+  lines.push(...problems);
 
   let validation: AppValidation | undefined;
   let validationError: string | undefined;
@@ -409,7 +508,9 @@ async function changeAppComponents(client: DataverseClient, params: ChangeParams
   let published = false;
   let publishProblem: string | undefined;
   if (params.publish) {
-    if (validationError) {
+    if (problems.length > 0) {
+      publishProblem = "The app was not published because the change did not come out as requested.";
+    } else if (validationError) {
       publishProblem = "The app was not published because ValidateApp failed. Call again with validate: false to publish without validation.";
     } else if (validation && validationBlocksPublish(validation)) {
       publishProblem = "The app was not published because ValidateApp reported errors. Fix them, or call again with validate: false to publish anyway.";
@@ -417,6 +518,8 @@ async function changeAppComponents(client: DataverseClient, params: ChangeParams
       try {
         await client.callAction("PublishXml", { ParameterXml: appPublishXml(app.appId) });
         published = true;
+        app = await resolveApp(client, { appId: app.appId });
+        after = await readAppComponents(client, app.appUniqueId);
         lines.push("Published the app.");
       } catch (error) {
         publishProblem = `Publishing the app failed: ${error instanceof Error ? error.message : String(error)}`;
@@ -425,30 +528,33 @@ async function changeAppComponents(client: DataverseClient, params: ChangeParams
     if (publishProblem) {
       lines.push(publishProblem);
     }
-  } else if (toChange.length > 0) {
-    lines.push("The app was not published: users see the change after it is published (call again with publish: true, or publish the app in the app designer).");
   }
 
-  const after = await readAppComponents(client, app);
-  const afterKeys = new Set(after.map(existingKey));
-  const notReflected = toChange.filter((component) => operation === "add" ? !afterKeys.has(requestedKey(component)) : afterKeys.has(requestedKey(component)));
-  if (notReflected.length > 0) {
-    lines.push(`appmodulecomponents does not show the change yet for: ${notReflected.map(describeRequested).join(", ")}.` +
-      (published ? "" : " Changes to an unpublished app may only show there after the app is published."));
+  const differences = await unpublishedDifferences(client, app, after);
+  const pending = describeDifferences(differences);
+  if (pending) {
+    lines.push(pending);
+  } else if (toChange.length > 0 && !published) {
+    lines.push(app.hasPublishedVersion
+      ? "The app's components match the published app, so there is nothing to publish."
+      : "The app has never been published: users see it after it is published (publish: true).");
   }
 
   const payload: Record<string, unknown> = {
     app,
-    [operation === "add" ? "added" : "removed"]: toChange.map(requestedSummary),
-    [operation === "add" ? "alreadyInApp" : "notInApp"]: unchanged.map(requestedSummary)
+    [adding ? "added" : "removed"]: toChange.map(requestedSummary),
+    [adding ? "alreadyInApp" : "notInApp"]: unchanged.map(requestedSummary)
   };
+  if (notApplied.length > 0) payload.notApplied = notApplied.map(requestedSummary);
+  if (unexpectedlyAdded.length > 0) payload.unexpectedlyAdded = unexpectedlyAdded;
+  if (unexpectedlyRemoved.length > 0) payload.unexpectedlyRemoved = unexpectedlyRemoved;
   if (validation) payload.validation = validation;
   if (validationError) payload.validationError = validationError;
   payload.published = published;
-  if (notReflected.length > 0) payload.notYetReflected = notReflected.map(requestedSummary);
+  if (pending) payload.notPublishedYet = differences;
   payload.components = after;
 
-  return textResult(lines.join("\n"), payload, !!publishProblem);
+  return textResult(lines.join("\n"), payload, problems.length > 0 || !!publishProblem);
 }
 
 export function addAppComponentsTool(server: McpServer, client: DataverseClient) {
@@ -456,7 +562,7 @@ export function addAppComponentsTool(server: McpServer, client: DataverseClient)
     "add_app_components",
     {
       title: "Add Model-Driven App Components",
-      description: "Adds tables, forms, views, charts, a site map or business process flows to a model-driven app with the AddAppComponents action (appmodulecomponent rows cannot be created directly). Tables are given by logical name. Components already in the app are skipped. Then runs ValidateApp (validate, default true) and, with publish: true, publishes the app so users see the change; publishing is skipped when validation reports errors. Returns the app's components afterwards.",
+      description: "Adds tables, forms, views, charts, a site map or business process flows to a model-driven app with the AddAppComponents action (appmodulecomponent rows cannot be created directly). Tables are given by logical name. Components already in the app are skipped, and the change is checked against the app's components afterwards. Then runs ValidateApp (validate, default true) and, with publish: true, publishes the app so users see the change; publishing is skipped when the change did not come out as requested or validation reports errors.",
       inputSchema: {
         ...appSelectorShape,
         ...componentShape,
@@ -480,7 +586,7 @@ export function removeAppComponentsTool(server: McpServer, client: DataverseClie
     "remove_app_components",
     {
       title: "Remove Model-Driven App Components",
-      description: "Removes tables, forms, views, charts, a site map or business process flows from a model-driven app with the RemoveAppComponents action. The components themselves are not deleted. Tables are given by logical name. Components not in the app are skipped. Then runs ValidateApp (validate, default true) and, with publish: true, publishes the app; publishing is skipped when validation reports errors. Returns the app's components afterwards.",
+      description: "Removes tables, forms, views, charts, a site map or business process flows from a model-driven app with the RemoveAppComponents action. The components themselves are not deleted. Tables are given by logical name. Components not in the app are skipped, and the change is checked against the app's components afterwards. Then runs ValidateApp (validate, default true) and, with publish: true, publishes the app; publishing is skipped when the change did not come out as requested or validation reports errors.",
       inputSchema: {
         ...appSelectorShape,
         ...componentShape,

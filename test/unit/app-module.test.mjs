@@ -11,7 +11,9 @@ import {
 import { fakeClient, registerTools } from './helpers/fake-tools.mjs';
 
 const APP_ID = '00000000-0000-0000-0000-00000000a001';
-const APP_UNIQUE = '00000000-0000-0000-0000-00000000a002';
+const PUBLISHED_VERSION = '00000000-0000-0000-0000-00000000a002';
+const UNPUBLISHED_VERSION = '00000000-0000-0000-0000-00000000a003';
+const BASE_ENTITY = '00000000-0000-0000-0000-0000000000e0';
 const ZOO = '00000000-0000-0000-0000-0000000000e1';
 const HEALTH = '00000000-0000-0000-0000-0000000000e2';
 const SITEMAP = '00000000-0000-0000-0000-0000000005a1';
@@ -20,43 +22,57 @@ const VIEW = '00000000-0000-0000-0000-0000000f0002';
 const CHART = '00000000-0000-0000-0000-0000000f0003';
 const BPF = '00000000-0000-0000-0000-0000000f0004';
 
-const APP = { appmoduleid: APP_ID, appmoduleidunique: APP_UNIQUE, uniquename: 'zoo_ZooManagement', name: 'Zoo Management' };
-const TABLES = { zoo_zoo: ZOO, zoo_healthcheck: HEALTH };
-const TYPE_OF = { entity: 1, savedquery: 26, workflow: 29, savedqueryvisualization: 59, systemform: 60, sitemap: 62 };
+const APP = { appmoduleid: APP_ID, appmoduleidunique: PUBLISHED_VERSION, uniquename: 'zoo_ZooManagement', name: 'Zoo Management' };
+const TABLES = { entity: BASE_ENTITY, zoo_zoo: ZOO, zoo_healthcheck: HEALTH };
+const TYPE_OF = { savedquery: 26, workflow: 29, savedqueryvisualization: 59, systemform: 60, sitemap: 62 };
 const FORMATTED = { 1: 'Entities', 26: 'Views', 29: 'Business Process Flows', 59: 'Charts', 60: 'Forms', 62: 'Sitemap' };
+const STARTING_COMPONENTS = [{ componenttype: 1, objectid: ZOO }, { componenttype: 62, objectid: SITEMAP }];
 
-// A scripted Dataverse with the Zoo Management app: its components change when the actions run.
-function zooDataverse({ published = true, reflectChanges = true, validation, publishError } = {}) {
-  const components = [
-    { componenttype: 1, objectid: ZOO },
-    { componenttype: 62, objectid: SITEMAP }
-  ];
+/**
+ * A scripted Dataverse with the Zoo Management app. Like Dataverse, the first change of the
+ * published app creates an unpublished version with its own appmoduleidunique, a table is added
+ * by a reference of its own type, a Microsoft.Dynamics.CRM.entity reference adds the base
+ * "entity" table, and publishing replaces the published components.
+ */
+function zooDataverse({ published = true, unpublished, validation, publishError, ignoreActions = false, addBaseEntityInstead = false } = {}) {
+  const state = {
+    published: published ? STARTING_COMPONENTS.map((row) => ({ ...row })) : null,
+    unpublished: unpublished ?? (published ? null : STARTING_COMPONENTS.map((row) => ({ ...row })))
+  };
+  const componentsOf = (version) => version === UNPUBLISHED_VERSION ? state.unpublished ?? [] : version === PUBLISHED_VERSION ? state.published ?? [] : [];
   const applyAction = (name, body) => {
-    if (!reflectChanges) return;
+    state.unpublished ??= state.published.map((row) => ({ ...row }));
+    if (ignoreActions) return;
     for (const reference of body.Components) {
-      const type = TYPE_OF[reference['@odata.type'].replace('Microsoft.Dynamics.CRM.', '')];
-      const id = Object.entries(reference).find(([key]) => key !== '@odata.type')[1];
-      const index = components.findIndex((row) => row.componenttype === type && row.objectid === id);
-      if (name === 'AddAppComponents' && index < 0) components.push({ componenttype: type, objectid: id });
-      if (name === 'RemoveAppComponents' && index >= 0) components.splice(index, 1);
+      const typeName = reference['@odata.type'].replace('Microsoft.Dynamics.CRM.', '');
+      const [type, id] = TABLES[typeName]
+        ? [1, addBaseEntityInstead ? BASE_ENTITY : TABLES[typeName]]
+        : [TYPE_OF[typeName], Object.entries(reference).find(([key]) => key !== '@odata.type')[1]];
+      const index = state.unpublished.findIndex((row) => row.componenttype === type && row.objectid === id);
+      if (name === 'AddAppComponents' && index < 0) state.unpublished.push({ componenttype: type, objectid: id });
+      if (name === 'RemoveAppComponents' && index >= 0) state.unpublished.splice(index, 1);
     }
   };
-  return fakeClient({
+  const client = fakeClient({
     get: (endpoint) => {
       const url = decodeURIComponent(endpoint);
       if (url.startsWith('appmodules?$select=appmoduleid')) {
         const hit = url.includes("uniquename eq 'zoo_ZooManagement'") || url.includes(`appmoduleid eq ${APP_ID}`);
-        return { value: published && hit ? [APP] : [] };
+        return { value: state.published && hit ? [APP] : [] };
+      }
+      if (url.startsWith(`appmodules(${APP_ID})/Microsoft.Dynamics.CRM.RetrieveUnpublished()`)) {
+        return state.unpublished ? { appmoduleidunique: UNPUBLISHED_VERSION, componentstate: 1 } : { appmoduleidunique: PUBLISHED_VERSION, componentstate: 0 };
       }
       if (url.startsWith('appmodules/Microsoft.Dynamics.CRM.RetrieveUnpublishedMultiple()')) {
-        return { value: [APP, { ...APP, appmoduleid: 'x', uniquename: 'other_App' }] };
+        return { value: [{ ...APP, appmoduleidunique: UNPUBLISHED_VERSION }, { ...APP, appmoduleid: 'x', uniquename: 'other_App' }] };
       }
       if (url.startsWith('appmodules?$select=uniquename,name')) {
-        return { value: published ? [APP, { uniquename: 'msdyn_SolutionHealthHub', name: 'Solution Health Hub' }] : [] };
+        return { value: state.published ? [APP, { uniquename: 'msdyn_SolutionHealthHub', name: 'Solution Health Hub' }] : [] };
       }
       if (url.startsWith('appmodulecomponents?')) {
+        const version = /_appmoduleidunique_value eq ([0-9a-f-]+)/.exec(url)[1];
         return {
-          value: components.map((row, index) => ({
+          value: componentsOf(version).map((row, index) => ({
             appmodulecomponentid: `00000000-0000-0000-0000-00000000c00${index}`,
             componenttype: row.componenttype,
             'componenttype@OData.Community.Display.V1.FormattedValue': FORMATTED[row.componenttype],
@@ -84,15 +100,23 @@ function zooDataverse({ published = true, reflectChanges = true, validation, pub
       const match = /^EntityDefinitions\(LogicalName='([^']+)'\)/.exec(endpoint);
       const id = match && TABLES[match[1]];
       if (!id) throw new Error(`Dataverse API Error: Could not find an entity with LogicalName = '${match?.[1]}'. (Code: 0x80060888)\nHTTP status: 404 Not Found`);
-      return { MetadataId: id.toUpperCase(), LogicalName: match[1] };
+      return { MetadataId: id.toUpperCase(), LogicalName: match[1], PrimaryIdAttribute: `${match[1]}id` };
     },
     callAction: (name, body) => {
-      if (name === 'PublishXml' && publishError) throw new Error(publishError);
+      if (name === 'PublishXml') {
+        if (publishError) throw new Error(publishError);
+        if (state.unpublished) {
+          state.published = state.unpublished;
+          state.unpublished = null;
+        }
+      }
       if (name === 'AddAppComponents' || name === 'RemoveAppComponents') applyAction(name, body);
       return undefined;
     },
     callFunction: () => validation ?? { AppValidationResponse: { ValidationSuccess: true, ValidationIssueList: [] } }
   });
+  client.state = state;
+  return client;
 }
 
 function tools(client) {
@@ -108,26 +132,48 @@ function actions(client, name) {
   return client.callsTo('callAction').filter(([action]) => action === name).map(([, body]) => body);
 }
 
+function componentQueries(client) {
+  return client.callsTo('get').map(([endpoint]) => decodeURIComponent(endpoint)).filter((url) => url.startsWith('appmodulecomponents?'));
+}
+
 test('list_app_components finds the app by unique name and names its tables and site map', async () => {
   const client = zooDataverse();
   const result = await tools(client).call('list_app_components', { appUniqueName: 'zoo_ZooManagement' });
   assert.ok(!result.isError, result.content[0].text);
-  assert.match(result.content[0].text, /^App 'Zoo Management' \(zoo_ZooManagement\) has 2 component\(s\), including the tables zoo_zoo\./);
+  assert.match(result.content[0].text, /^App 'Zoo Management' \(zoo_ZooManagement\) has 2 component\(s\), including the tables zoo_zoo\.$/m);
+  assert.doesNotMatch(result.content[0].text, /Not published yet/);
 
   const gets = client.callsTo('get');
   assert.equal(decodeURIComponent(gets[0][0]), "appmodules?$select=appmoduleid,appmoduleidunique,uniquename,name&$filter=uniquename eq 'zoo_ZooManagement'");
+  assert.equal(gets[1][0], `appmodules(${APP_ID})/Microsoft.Dynamics.CRM.RetrieveUnpublished()?$select=appmoduleidunique,componentstate`);
   const componentQuery = gets.find(([endpoint]) => endpoint.startsWith('appmodulecomponents?'));
-  assert.match(decodeURIComponent(componentQuery[0]), new RegExp(`\\$filter=_appmoduleidunique_value eq ${APP_UNIQUE}$`));
+  assert.match(decodeURIComponent(componentQuery[0]), new RegExp(`\\$filter=_appmoduleidunique_value eq ${PUBLISHED_VERSION}$`));
   assert.equal(componentQuery[2].Prefer, 'odata.include-annotations="OData.Community.Display.V1.FormattedValue"');
 
   const body = payload(result);
-  assert.deepEqual(body.app, { appId: APP_ID, appUniqueId: APP_UNIQUE, uniqueName: 'zoo_ZooManagement', name: 'Zoo Management', published: true });
+  assert.deepEqual(body.app, {
+    appId: APP_ID, uniqueName: 'zoo_ZooManagement', name: 'Zoo Management',
+    appUniqueId: PUBLISHED_VERSION, publishedAppUniqueId: PUBLISHED_VERSION, hasPublishedVersion: true, hasUnpublishedVersion: false
+  });
   assert.deepEqual(body.tables, ['zoo_zoo']);
   assert.equal(body.components[0].typeName, 'Entities');
   assert.equal(body.components[0].logicalName, 'zoo_zoo');
   assert.equal(body.components[1].componentType, 62);
   assert.equal(body.components[1].name, 'Zoo Management');
   assert.equal(body.components[1].uniqueName, 'zoo_ZooManagement');
+});
+
+test('list_app_components reads the unpublished version and shows what is not published yet', async () => {
+  const client = zooDataverse({ unpublished: [{ componenttype: 1, objectid: HEALTH }, { componenttype: 62, objectid: SITEMAP }] });
+  const result = await tools(client).call('list_app_components', { appUniqueName: 'zoo_ZooManagement' });
+  assert.ok(!result.isError, result.content[0].text);
+  assert.deepEqual(componentQueries(client).map((url) => url.slice(-36)), [UNPUBLISHED_VERSION, PUBLISHED_VERSION]);
+  const body = payload(result);
+  assert.equal(body.app.hasUnpublishedVersion, true);
+  assert.deepEqual(body.tables, ['zoo_healthcheck']);
+  assert.deepEqual(body.notPublishedYet.added.map((component) => component.logicalName), ['zoo_healthcheck']);
+  assert.deepEqual(body.notPublishedYet.removed.map((component) => component.logicalName), ['zoo_zoo']);
+  assert.match(result.content[0].text, new RegExp(`\\nNot published yet: added table zoo_healthcheck \\(${HEALTH}\\); removed table zoo_zoo \\(${ZOO}\\)\\. Users see these changes after the app is published\\.`));
 });
 
 test('list_app_components finds the app by appmoduleid', async () => {
@@ -141,7 +187,10 @@ test('list_app_components falls back to RetrieveUnpublishedMultiple for an app n
   const client = zooDataverse({ published: false });
   const result = await tools(client).call('list_app_components', { appUniqueName: 'ZOO_zoomanagement' });
   assert.ok(!result.isError, result.content[0].text);
-  assert.equal(payload(result).app.published, false);
+  const body = payload(result);
+  assert.equal(body.app.hasPublishedVersion, false);
+  assert.equal(body.app.appUniqueId, UNPUBLISHED_VERSION);
+  assert.deepEqual(body.tables, ['zoo_zoo']);
   assert.match(result.content[0].text, /The app has never been published\./);
 });
 
@@ -162,29 +211,33 @@ test('the tools need exactly one of appUniqueName and appId', async () => {
   }
 });
 
-test('add_app_components adds a table by logical name as its MetadataId and validates the app', async () => {
+test('add_app_components adds a table by a reference of its own type and checks the unpublished version', async () => {
   const client = zooDataverse();
   const result = await tools(client).call('add_app_components', { appUniqueName: 'zoo_ZooManagement', tables: ['zoo_healthcheck'] });
   assert.ok(!result.isError, result.content[0].text);
 
-  assert.equal(client.callsTo('getMetadata')[0][0], "EntityDefinitions(LogicalName='zoo_healthcheck')?$select=MetadataId,LogicalName");
+  assert.equal(client.callsTo('getMetadata')[0][0], "EntityDefinitions(LogicalName='zoo_healthcheck')?$select=MetadataId,LogicalName,PrimaryIdAttribute");
   assert.deepEqual(actions(client, 'AddAppComponents'), [{
     AppId: APP_ID,
-    Components: [{ '@odata.type': 'Microsoft.Dynamics.CRM.entity', entityid: HEALTH }]
+    Components: [{ '@odata.type': 'Microsoft.Dynamics.CRM.zoo_healthcheck', zoo_healthcheckid: HEALTH }]
   }]);
+  // Before the change the components come from the published version, afterwards from the new unpublished one.
+  assert.deepEqual(componentQueries(client).map((url) => url.slice(-36)), [PUBLISHED_VERSION, UNPUBLISHED_VERSION, PUBLISHED_VERSION]);
   assert.deepEqual(client.callsTo('callFunction'), [['ValidateApp', { AppModuleId: APP_ID }]]);
   assert.equal(actions(client, 'PublishXml').length, 0);
 
   const text = result.content[0].text;
   assert.match(text, /^Added 1 component\(s\) to app 'Zoo Management' \(zoo_ZooManagement\): Table zoo_healthcheck\./);
   assert.match(text, /\nValidateApp: no issues\.\n/);
-  assert.match(text, /The app was not published/);
+  assert.match(text, new RegExp(`\\nNot published yet: added table zoo_healthcheck \\(${HEALTH}\\)\\.`));
   const body = payload(result);
   assert.deepEqual(body.added, [{ type: 'Table', logicalName: 'zoo_healthcheck', objectId: HEALTH }]);
   assert.equal(body.published, false);
+  assert.equal(body.app.appUniqueId, UNPUBLISHED_VERSION);
   assert.deepEqual(body.validation, { success: true, issues: [] });
   assert.ok(body.components.some((component) => component.logicalName === 'zoo_healthcheck'));
-  assert.equal(body.notYetReflected, undefined);
+  assert.equal(body.notApplied, undefined);
+  assert.equal(body.unexpectedlyAdded, undefined);
 });
 
 test('add_app_components publishes only this app module when asked', async () => {
@@ -194,11 +247,15 @@ test('add_app_components publishes only this app module when asked', async () =>
   assert.deepEqual(actions(client, 'PublishXml'), [{
     ParameterXml: `<importexportxml><appmodules><appmodule>${APP_ID}</appmodule></appmodules></importexportxml>`
   }]);
-  assert.equal(payload(result).published, true);
+  const body = payload(result);
+  assert.equal(body.published, true);
+  assert.equal(body.notPublishedYet, undefined);
+  assert.ok(body.components.some((component) => component.logicalName === 'zoo_healthcheck'));
   assert.match(result.content[0].text, /Published the app\./);
+  assert.doesNotMatch(result.content[0].text, /not published/i);
 });
 
-test('add_app_components sends forms, views, charts, site maps and process flows as typed references', async () => {
+test('add_app_components sends forms, views, charts and process flows as typed references', async () => {
   const client = zooDataverse();
   const result = await tools(client).call('add_app_components', {
     appId: APP_ID, forms: [FORM], views: [VIEW], charts: [CHART], businessProcessFlows: [BPF], validate: false
@@ -218,9 +275,13 @@ test('add_app_components sends forms, views, charts, site maps and process flows
   assert.ok(payload(result).components.some((component) => component.objectId === VIEW && component.name === undefined));
 });
 
-test('toEntityReference uses the key of each component type', () => {
+test('toEntityReference references a table by its own type and other components by their record type', () => {
+  assert.deepEqual(
+    toEntityReference({ kind: 'tables', objectId: HEALTH, logicalName: 'zoo_healthcheck', primaryIdAttribute: 'zoo_healthcheckid' }),
+    { '@odata.type': 'Microsoft.Dynamics.CRM.zoo_healthcheck', zoo_healthcheckid: HEALTH }
+  );
+  assert.throws(() => toEntityReference({ kind: 'tables', objectId: HEALTH }), /logical name and primary key/);
   assert.deepEqual(toEntityReference({ kind: 'sitemaps', objectId: SITEMAP }), { '@odata.type': 'Microsoft.Dynamics.CRM.sitemap', sitemapid: SITEMAP });
-  assert.deepEqual(toEntityReference({ kind: 'tables', objectId: ZOO }), { '@odata.type': 'Microsoft.Dynamics.CRM.entity', entityid: ZOO });
   assert.equal(appPublishXml(APP_ID), `<importexportxml><appmodules><appmodule>${APP_ID}</appmodule></appmodules></importexportxml>`);
 });
 
@@ -228,7 +289,7 @@ test('add_app_components skips components already in the app', async () => {
   const client = zooDataverse();
   const result = await tools(client).call('add_app_components', { appUniqueName: 'zoo_ZooManagement', tables: ['zoo_zoo', 'zoo_healthcheck', 'ZOO_HEALTHCHECK'], sitemaps: [SITEMAP.toUpperCase()] });
   assert.ok(!result.isError, result.content[0].text);
-  assert.deepEqual(actions(client, 'AddAppComponents')[0].Components, [{ '@odata.type': 'Microsoft.Dynamics.CRM.entity', entityid: HEALTH }]);
+  assert.deepEqual(actions(client, 'AddAppComponents')[0].Components, [{ '@odata.type': 'Microsoft.Dynamics.CRM.zoo_healthcheck', zoo_healthcheckid: HEALTH }]);
   const body = payload(result);
   assert.deepEqual(body.alreadyInApp, [
     { type: 'Table', logicalName: 'zoo_zoo', objectId: ZOO },
@@ -243,7 +304,33 @@ test('add_app_components does not call the action when everything is already in 
   assert.ok(!result.isError, result.content[0].text);
   assert.equal(actions(client, 'AddAppComponents').length, 0);
   assert.match(result.content[0].text, /^Nothing to add in app 'Zoo Management'/);
-  assert.doesNotMatch(result.content[0].text, /was not published/);
+  assert.doesNotMatch(result.content[0].text, /not published/i);
+});
+
+test('a change Dataverse does not apply is an error and stops the publish', async () => {
+  const client = zooDataverse({ ignoreActions: true });
+  const result = await tools(client).call('add_app_components', { appUniqueName: 'zoo_ZooManagement', tables: ['zoo_healthcheck'], publish: true });
+  assert.equal(result.isError, true);
+  assert.equal(actions(client, 'PublishXml').length, 0);
+  assert.match(result.content[0].text, /Dataverse accepted the request, but the app's components do not show the change for: Table zoo_healthcheck\./);
+  assert.match(result.content[0].text, /The app was not published because the change did not come out as requested\./);
+  assert.deepEqual(payload(result).notApplied, [{ type: 'Table', logicalName: 'zoo_healthcheck', objectId: HEALTH }]);
+});
+
+test('components Dataverse adds without being asked are reported with the way to remove them', async () => {
+  const client = zooDataverse({ addBaseEntityInstead: true });
+  const result = await tools(client).call('add_app_components', { appUniqueName: 'zoo_ZooManagement', tables: ['zoo_healthcheck'], publish: true });
+  assert.equal(result.isError, true);
+  assert.equal(actions(client, 'PublishXml').length, 0);
+  assert.match(result.content[0].text, new RegExp(`Dataverse also added components that were not requested: table entity \\(${BASE_ENTITY}\\)\\. Remove them with remove_app_components \\(tables: \\["entity"\\]\\)\\.`));
+  const body = payload(result);
+  assert.deepEqual(body.unexpectedlyAdded.map((component) => component.logicalName), ['entity']);
+  assert.deepEqual(body.notApplied.map((component) => component.logicalName), ['zoo_healthcheck']);
+
+  // The suggested call removes the base table again: an entity reference resolves to it.
+  const cleanup = await tools(client).call('remove_app_components', { appUniqueName: 'zoo_ZooManagement', tables: ['entity'] });
+  assert.ok(!cleanup.isError, cleanup.content[0].text);
+  assert.ok(!client.state.unpublished.some((row) => row.objectid === BASE_ENTITY));
 });
 
 test('validation errors stop the publish and are reported as an error', async () => {
@@ -333,15 +420,8 @@ test('a failed publish is an error that still reports the added components', asy
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /^Added 1 component\(s\)/);
   assert.match(result.content[0].text, /Publishing the app failed: Dataverse API Error: Publish failed\./);
+  assert.match(result.content[0].text, /Not published yet: added table zoo_healthcheck/);
   assert.equal(payload(result).published, false);
-});
-
-test('add_app_components reports components that appmodulecomponents does not show yet', async () => {
-  const client = zooDataverse({ reflectChanges: false });
-  const result = await tools(client).call('add_app_components', { appUniqueName: 'zoo_ZooManagement', tables: ['zoo_healthcheck'] });
-  assert.ok(!result.isError, result.content[0].text);
-  assert.match(result.content[0].text, /appmodulecomponents does not show the change yet for: Table zoo_healthcheck\. Changes to an unpublished app may only show there after the app is published\./);
-  assert.deepEqual(payload(result).notYetReflected, [{ type: 'Table', logicalName: 'zoo_healthcheck', objectId: HEALTH }]);
 });
 
 test('an unknown table stops add_app_components before any change', async () => {
@@ -370,7 +450,7 @@ test('remove_app_components removes only components that are in the app', async 
   assert.ok(!result.isError, result.content[0].text);
   assert.deepEqual(actions(client, 'RemoveAppComponents'), [{
     AppId: APP_ID,
-    Components: [{ '@odata.type': 'Microsoft.Dynamics.CRM.entity', entityid: ZOO }]
+    Components: [{ '@odata.type': 'Microsoft.Dynamics.CRM.zoo_zoo', zoo_zooid: ZOO }]
   }]);
   assert.equal(actions(client, 'AddAppComponents').length, 0);
   const body = payload(result);
@@ -378,6 +458,16 @@ test('remove_app_components removes only components that are in the app', async 
   assert.deepEqual(body.notInApp, [{ type: 'Table', logicalName: 'zoo_healthcheck', objectId: HEALTH }]);
   assert.ok(!body.components.some((component) => component.componentType === 1));
   assert.match(result.content[0].text, /^Removed 1 component\(s\) from app 'Zoo Management' \(zoo_ZooManagement\): Table zoo_zoo\.\nNot in the app: Table zoo_healthcheck\./);
+  assert.match(result.content[0].text, new RegExp(`Not published yet: removed table zoo_zoo \\(${ZOO}\\)\\.`));
+});
+
+test('adding and removing a table again leaves nothing to publish', async () => {
+  const client = zooDataverse();
+  await tools(client).call('add_app_components', { appUniqueName: 'zoo_ZooManagement', tables: ['zoo_healthcheck'] });
+  const result = await tools(client).call('remove_app_components', { appUniqueName: 'zoo_ZooManagement', tables: ['zoo_healthcheck'] });
+  assert.ok(!result.isError, result.content[0].text);
+  assert.match(result.content[0].text, /\nThe app's components match the published app, so there is nothing to publish\.\n/);
+  assert.equal(payload(result).notPublishedYet, undefined);
 });
 
 test('the tools carry MCP annotations', () => {

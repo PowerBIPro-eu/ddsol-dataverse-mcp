@@ -72,14 +72,19 @@ try {
 
   if (testTable) {
     assert.ok(!listed.tables.includes(testTable), `${testTable} is already in the app; pick a table that is not`);
-    await check(`add_app_components adds ${testTable}`, async () => {
+    // call() fails on an error result, which includes a change Dataverse did not apply and
+    // components it changed without being asked.
+    await check(`add_app_components adds ${testTable} to the unpublished app`, async () => {
       const added = await call("add_app_components", { appUniqueName, tables: [testTable], validate: true, publish: false });
       assert.equal(added.added.length, 1);
-      console.log(`appmodulecomponents shows it: ${!added.notYetReflected}`);
+      assert.ok(added.components.some((component) => component.logicalName === testTable));
+      assert.ok(!added.validation.issues.some((issue) => issue.requiredComponents?.some((required) => required.schemaName === testTable)));
     });
     await check(`remove_app_components removes ${testTable} again`, async () => {
       const removed = await call("remove_app_components", { appUniqueName, tables: [testTable], validate: true, publish: false });
-      assert.ok(removed.removed.length === 1 || removed.notInApp.length === 1);
+      assert.equal(removed.removed.length, 1);
+      const tables = removed.components.filter((component) => component.componentType === 1).map((component) => component.logicalName).sort();
+      assert.deepEqual(tables, [...listed.tables].sort());
     });
   }
 
