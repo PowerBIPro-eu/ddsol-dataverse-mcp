@@ -179,6 +179,11 @@ import {
   getActiveDataverseEnvironmentTool,
   getDataverseAuthStatusTool
 } from "./tools/environment-tools.js";
+import {
+  listAppComponentsTool,
+  addAppComponentsTool,
+  removeAppComponentsTool
+} from "./tools/app-module-tools.js";
 
 // Environment variables for Dataverse authentication
 // DATAVERSE_URL is optional in device mode: it's just the starting environment;
@@ -383,6 +388,11 @@ deleteChartTool(server, dataverseClient);
 
 // Register publish tool
 publishDataverseCustomizationsTool(server, dataverseClient);
+
+// Register model-driven app component tools
+listAppComponentsTool(server, dataverseClient);
+addAppComponentsTool(server, dataverseClient);
+removeAppComponentsTool(server, dataverseClient);
 
 // Register business process flow tools
 createBusinessProcessFlowTool(server, dataverseClient);

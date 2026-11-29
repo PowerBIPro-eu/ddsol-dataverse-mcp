@@ -67,6 +67,15 @@ export type SetSolutionContextOutcome = 'project-created' | 'project-updated' | 
 /** A read failing with "does not exist" within windowMs after a write is retried once after delayMs. */
 export const readRetry = { windowMs: 60_000, delayMs: 3000 };
 
+const guidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function functionParameterLiteral(value: string | number | boolean): string {
+  if (typeof value !== 'string' || guidPattern.test(value)) {
+    return String(value);
+  }
+  return encodeURIComponent(`'${value.replace(/'/g, "''")}'`);
+}
+
 function sameSolution(a: string, b: string): boolean {
   return a.toLowerCase() === b.toLowerCase();
 }
@@ -524,10 +533,19 @@ export class DataverseClient {
       'PublishXml', 'PublishAllXml', 'ImportSolution', 'ExportSolution',
       'InsertOptionValue', 'UpdateOptionValue', 'DeleteOptionValue', 'OrderOption',
       'InsertStatusValue', 'UpdateStateValue',
-      'AddSolutionComponent', 'RemoveSolutionComponent'
+      'AddSolutionComponent', 'RemoveSolutionComponent',
+      'AddAppComponents', 'RemoveAppComponents'
     ];
     const actionUrl = globalActions.includes(actionName) ? actionName : `Microsoft.Dynamics.CRM.${actionName}`;
     return (await this.sendSolutionAware<T>('post', actionUrl, { data })).data;
+  }
+
+  // Unbound functions (such as ValidateApp) are GET requests with their parameters inline,
+  // without the namespace: ValidateApp(AppModuleId=<guid>). GUIDs, numbers and booleans are
+  // written as they are, other strings as quoted literals.
+  async callFunction<T = any>(functionName: string, parameters: Record<string, string | number | boolean> = {}): Promise<T> {
+    const inline = Object.entries(parameters).map(([name, value]) => `${name}=${functionParameterLiteral(value)}`).join(',');
+    return this.get<T>(`${functionName}(${inline})`);
   }
 
   // Action-specific method for calling Dataverse actions bound to a specific record

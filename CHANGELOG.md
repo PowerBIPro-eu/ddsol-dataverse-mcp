@@ -5,6 +5,17 @@ All notable changes to the Dataverse MCP Server project will be documented in th
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Model-driven app component tools, so an agent can add a new table to an app without the app designer (`appmodulecomponent` rows cannot be created directly):
+  - `list_app_components`: the components of an app found by `appUniqueName` or `appId`, read from `appmodulecomponents` (`_appmoduleidunique_value`), with table logical names and the names of forms, views, charts, site maps and business process flows. With `validate: true` it also runs `ValidateApp` and names the components the app needs but lacks, such as a table its site map shows. Read-only.
+  - `add_app_components`: the unbound `AddAppComponents` action for `tables` (logical names, sent as their `MetadataId`), `forms`, `views`, `charts`, `sitemaps` and `businessProcessFlows`. Skips components already in the app, then runs `ValidateApp` (default) and, with `publish: true`, publishes the app module alone. Validation errors stop the publish; warnings do not.
+  - `remove_app_components`: the `RemoveAppComponents` counterpart.
+  - An app that was saved but never published is found through `RetrieveUnpublishedMultiple`.
+- `DataverseClient.callFunction` for unbound functions such as `ValidateApp(AppModuleId=<guid>)` (GET, no namespace). `callAction` sends `AddAppComponents` and `RemoveAppComponents` without the namespace.
+- `test/test-app-components-live.mjs`: a live check of the three tools, read-only unless `DATAVERSE_APP_TEST_TABLE` names a table to add to the app and remove again (`DATAVERSE_URL=<environment> DATAVERSE_APP=<app unique name> node test/test-app-components-live.mjs`).
+
 ## [0.2.46]
 
 ### Added
