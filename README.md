@@ -28,6 +28,8 @@ A Model Context Protocol (MCP) server for Microsoft Dataverse that enables schem
 
 ✅ **Business Record Creation** - Create individual Dataverse business records with structured payloads and lookup bindings
 
+✅ **Model-Driven App Components** - List, add and remove the tables, forms, views, charts, site map and business process flows of a model-driven app, validate it and publish it
+
 ✅ **Professional Integration** - OAuth2 authentication, comprehensive error handling, and enterprise-ready deployment
 
 ✅ **Production Ready** - Comprehensive testing completed with 7 critical bugs found and fixed, 100% tool coverage achieved
@@ -47,6 +49,7 @@ A Model Context Protocol (MCP) server for Microsoft Dataverse that enables schem
   - [Schema Export Operations](#schema-export-operations)
   - [Business Process Flow Operations](#business-process-flow-operations)
   - [View Grid Control Operations](#view-grid-control-operations)
+  - [Model-Driven App Component Operations](#model-driven-app-component-operations)
   - [WebAPI Call Generator](#webapi-call-generator)
   - [PowerPages WebAPI Generator](#powerpages-webapi-generator)
   - [PowerPages Configuration Management](#powerpages-configuration-management)
@@ -82,6 +85,7 @@ A Model Context Protocol (MCP) server for Microsoft Dataverse that enables schem
   - [Managing Teams](#managing-teams)
   - [Managing Business Units](#managing-business-units)
   - [Creating a Business Process Flow](#creating-a-business-process-flow)
+  - [Adding a Table to a Model-Driven App](#adding-a-table-to-a-model-driven-app)
   - [Exporting Solution Schema](#exporting-solution-schema)
   - [Mermaid Diagram Generation](#mermaid-diagram-generation)
   - [WebAPI Call Generator](#webapi-call-generator)
@@ -263,6 +267,17 @@ The XAML generator mirrors real solution exports exactly (one `EntityComposite` 
 
 ### View Grid Control Operations
 - **set_dataverse_view_powerapps_grid_control** - **Set Dataverse View Power Apps Grid Control**: Adds, replaces, or reconfigures the Power Apps grid control (`Microsoft.PowerApps.PowerAppsOneGrid`) on a specific system view by editing its LayoutXML — the same per-view assignment shown in the maker portal's view designer "Components" panel, distinct from the table-wide grid control setting. Exposes the full documented parameter set (editing, filtering/sorting/grouping/aggregation, selection, jump bar, pagination, choice colors, status/type icons, navigation types, reflow behavior, list-view options, lookup filter behavior, customizer control, and which of web/mobile/tablet form factors show the control). Requires `confirmUpdate: true`; publishing remains separate via `publish_dataverse_customizations`.
+
+### Model-Driven App Component Operations
+- **list_app_components** - **List Model-Driven App Components**: Lists the components of an app found by `appUniqueName` (for example `zoo_ZooManagement`) or `appId` (`appmoduleid`) as the app designer shows them: tables with their logical names, forms, views, charts, the site map and business process flows, with names where they can be read, and what is not published yet (`notPublishedYet`). With `validate: true` it also runs `ValidateApp`, which names components the app needs but does not contain, such as a table its site map shows. Read-only.
+- **add_app_components** - **Add Model-Driven App Components**: Adds `tables` (logical names), `forms`, `views`, `charts`, `sitemaps` and `businessProcessFlows` (IDs) with the unbound `AddAppComponents` action. Components already in the app are skipped. The change is then checked against the app's components: a requested change Dataverse did not make, or a component it added or removed without being asked, makes the result an error. Then runs `ValidateApp` (`validate`, default `true`) and, with `publish: true`, publishes this app module only (`PublishXml` with `<importexportxml><appmodules><appmodule>…`). Publishing is skipped, and the result is an error, when the check fails or validation reports errors; warnings do not stop it. Returns the app's components afterwards.
+- **remove_app_components** - **Remove Model-Driven App Components**: The same for the `RemoveAppComponents` action. The components themselves are not deleted; components not in the app are skipped.
+
+`appmodulecomponent` rows cannot be created or deleted directly: these tools are how an agent adds a new table to an app instead of asking someone to use the app designer. How Dataverse behaves (checked in a development environment):
+
+- An app has a published version and, once changed, an unpublished version, each with its own `appmoduleidunique`; components link to one of them through `_appmoduleidunique_value`. The actions and `ValidateApp` work on the unpublished version, so the tools read components from the version `RetrieveUnpublished` returns and compare it with the published one. `appmodulecomponents` filtered on the published `appmoduleidunique`, and `RetrieveAppComponents`, show the published app only. The actions and `ValidateApp` take the `appmoduleid`, which both versions share. An app that was saved but never published is found through `RetrieveUnpublishedMultiple`.
+- A table is added by a reference of the table's own type: `{ "@odata.type": "Microsoft.Dynamics.CRM.zoo_healthcheck", "zoo_healthcheckid": "<MetadataId>" }`. A reference of type `Microsoft.Dynamics.CRM.entity` adds the base `entity` table, whatever `entityid` it carries; if that happens, `remove_app_components` with `tables: ["entity"]` removes it again. The component's `objectid` is the table's `MetadataId`.
+- Views and forms use the references from the Microsoft documentation (`savedquery` with `savedqueryid`, `systemform` with `formid`); charts (`savedqueryvisualization`), site maps (`sitemap`) and business process flows (`workflow`) follow the same pattern but have not been tried against Dataverse yet. The check after each change catches a reference Dataverse handles differently.
 
 ### WebAPI Call Generator
 - **generate_webapi_call** ✅ **Fully Tested** - **Generate Dataverse WebAPI Call**: Generate HTTP requests, curl commands, and JavaScript examples for Dataverse WebAPI operations. Supports all CRUD operations, associations, actions, and functions with proper OData query parameters and headers.
@@ -1387,6 +1402,23 @@ Enable the table first (one-way), then create the process from a compact definit
 
 Step `type`/`controlDisplayName` and branch `valueType` are looked up from the column metadata; pass them yourself (or `classId`) with `resolveColumnsFromMetadata: false` when working offline. `build_business_process_flow_xaml` returns the generated XAML without writing anything, and `get_business_process_flow` returns the stored XAML of an existing process so it can be cloned.
 
+### Adding a Table to a Model-Driven App
+
+A new table does not appear in an app until it is one of the app's components, even when the site map already links to it. `ValidateApp` reports such a table as a component the site map needs.
+
+```json
+// 1. list_app_components: what the app contains, and what its site map needs
+{ "appUniqueName": "zoo_ZooManagement", "validate": true }
+// → ValidateApp (passed):
+//   - Warning: Site Map needs components that are not in the app: Health Check (zoo_healthcheck, table)
+//   Add the missing tables with add_app_components (tables: ["zoo_healthcheck"]).
+
+// 2. add_app_components: add the table, validate the app and publish it
+{ "appUniqueName": "zoo_ZooManagement", "tables": ["zoo_healthcheck"], "publish": true }
+```
+
+A table added without forms or views shows all of them; add specific `forms` and `views` (IDs from `list_dataverse_forms` and `list_dataverse_views`) to limit what the app shows. Leave `publish` out to keep the change unpublished, for example to review it in the app designer first: `list_app_components` then shows it under `notPublishedYet`.
+
 ### Exporting Solution Schema
 
 ```typescript
@@ -2481,7 +2513,8 @@ For faster development cycles, consider adding these read-only tools to your MCP
         "export_solution_schema",
         "generate_mermaid_diagram",
         "generate_webapi_call",
-        "generate_powerpages_webapi_call"
+        "generate_powerpages_webapi_call",
+        "list_app_components"
       ],
       "timeout": 900
     }

@@ -30,7 +30,7 @@ export function fakeClient(handlers = {}) {
   const calls = [];
   const methods = [
     'getMetadata', 'postMetadata', 'postMetadataWithResponse', 'putMetadata', 'patchMetadata', 'deleteMetadata',
-    'callAction', 'callBoundAction', 'get', 'post', 'patch', 'put', 'delete'
+    'callAction', 'callBoundAction', 'callFunction', 'get', 'post', 'patch', 'put', 'delete'
   ];
   const client = {
     calls,
