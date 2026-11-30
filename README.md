@@ -30,6 +30,10 @@ A Model Context Protocol (MCP) server for Microsoft Dataverse that enables schem
 
 ✅ **Model-Driven App Components** - List, add and remove the tables, forms, views, charts, site map and business process flows of a model-driven app, validate it and publish it
 
+✅ **Solution Sync with pac** - Clone or sync a Dataverse solution into the working folder with the Power Platform CLI (`sync_solution`)
+
+✅ **Stdio or Streamable HTTP** - Runs over stdio by default, or as a Streamable HTTP server with parallel sessions and an optional bearer token (`MCP_HTTP_PORT`)
+
 ✅ **Professional Integration** - OAuth2 authentication, comprehensive error handling, and enterprise-ready deployment
 
 ✅ **Production Ready** - Comprehensive testing completed with 7 critical bugs found and fixed, 100% tool coverage achieved
@@ -58,6 +62,7 @@ A Model Context Protocol (MCP) server for Microsoft Dataverse that enables schem
   - [Solution Workflow](#solution-workflow)
   - [Example: XYZ Organization Setup](#example-xyz-organization-setup)
   - [Project Solution Context (`.dataverse-mcp`)](#project-solution-context-dataverse-mcp)
+  - [Solution Sync with pac (`sync_solution`)](#solution-sync-with-pac-sync_solution)
 - [Supported Column Types](#supported-column-types)
   - [Column Type Details](#column-type-details)
   - [Tested Column Scenarios](#tested-column-scenarios)
@@ -75,6 +80,7 @@ A Model Context Protocol (MCP) server for Microsoft Dataverse that enables schem
   - [Option 1: Using .env file (Recommended for MCP Server Development)](#option-1-using-env-file-recommended-for-mcp-server-development)
   - [Option 2: Using MCP environment variables (Recommended for Normal Usage)](#option-2-using-mcp-environment-variables-recommended-for-normal-usage)
   - [Option 3: Hybrid Configuration](#option-3-hybrid-configuration)
+  - [Streamable HTTP mode](#streamable-http-mode)
 - [Usage Examples](#usage-examples)
   - [Creating a Custom Table](#creating-a-custom-table)
   - [Adding Columns to a Table](#adding-columns-to-a-table)
@@ -195,6 +201,7 @@ This MCP server provides comprehensive tools for Dataverse schema management:
 - **set_solution_context** ✅ **Fully Tested** - **Set Solution Context**: Sets the active solution context for all subsequent metadata operations. When a solution context is set, all created tables, columns, relationships, and other components will be automatically added to this solution. This is required before creating any custom components.
 - **get_solution_context** ✅ **Fully Tested** - **Get Solution Context**: Retrieves the currently active solution context information. Use this to check which solution is currently set for metadata operations and to verify the customization prefix being used for new components.
 - **clear_solution_context** ✅ **Fully Tested** - **Clear Solution Context**: Clears the currently active solution context. After clearing, metadata operations will not be associated with any specific solution. Use this when you want to work without a solution context or before switching to a different solution.
+- **sync_solution** - **Sync Dataverse Solution to the Working Folder**: Brings a solution into the working folder with the Power Platform CLI: `pac solution sync` when the folder already holds a solution project, otherwise `pac solution clone`. The files land in the working folder and are not committed; whoever runs the server commits them. See [Solution Sync with pac](#solution-sync-with-pac-sync_solution).
 
 ### Security Role Operations
 - **create_dataverse_role** ✅ **Fully Tested** - **Create Dataverse Security Role**: Creates a new security role in Dataverse to define permissions and access levels for users and teams. Security roles control what users can see and do within the system. Use this to establish custom permission sets for different user types or job functions.
@@ -373,6 +380,23 @@ The solution context lives in a `.dataverse-mcp` file in the working folder. It 
 - The environment is not part of the file: it is chosen per session (see [Environments and sessions](#environments-and-sessions)).
 
 Earlier versions recommended git-ignoring `.dataverse-mcp` and wrote a `lastUpdated` timestamp into it. Existing files keep working; remove the `.gitignore` entry and commit the file to share it.
+
+### Solution Sync with pac (`sync_solution`)
+
+`sync_solution` brings a Dataverse solution into the working folder of the server with the [Power Platform CLI](https://learn.microsoft.com/power-platform/developer/cli/introduction) (`pac`), which must be on `PATH` where the server runs. The files land in the working folder; the tool does not commit them. The host that runs the server (or you) commits them.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `solutionUniqueName` | the solution context (`set_solution_context` or `.dataverse-mcp`) | The solution to bring in. Without either, the tool returns an error. |
+| `folder` | `Solutions/<solutionUniqueName>` | The solution project folder, relative to the working folder. Absolute paths, paths that leave the working folder and symbolic links that lead out of it are refused. |
+| `mode` | `auto` | `auto`: `pac solution sync --solution-folder <folder>` when the folder holds a solution project (a `.cdsproj`, `src/Other/Solution.xml` or `Other/Solution.xml`), otherwise `pac solution clone --name <solution> --outputDirectory <parent of folder>`. `clone` refuses an existing project, `sync` a missing one. |
+| `timeoutMinutes` | `10` | pac is stopped after this time. |
+
+- `pac solution clone` names the project folder after the solution, so for a clone `folder` must end in the solution's unique name. If pac writes another folder (for example with different capitals), the tool says which one.
+- Both commands get `--environment <active environment>` when the session has one, so pac works on the environment the other tools use.
+- **Authentication.** With `DATAVERSE_AUTH_MODE=client_secret` the server creates its own pac profile `ddsol-mcp` for the active environment once per process (`pac auth delete`, `pac auth create --applicationId … --clientSecret … --tenant … --environment …`, `pac auth select`) and creates it again when the environment changes. pac accepts the client secret only as an argument; the secret is replaced by `***` in everything the tool returns or logs. In other authentication modes pac uses the profile already selected (`pac auth create` once, yourself).
+- pac runs without a shell, one command line at a time per server process, with the server's environment variables.
+- The result names the command (secret redacted), its exit code, the folder and the last 60 lines of pac's output. A missing `pac` is reported as such.
 
 ## Supported Column Types
 
@@ -742,6 +766,39 @@ DATAVERSE_TENANT_ID=common-tenant-id
       "alwaysAllow": [],
       "disabledTools": [],
       "timeout": 900
+    }
+  }
+}
+```
+
+### Streamable HTTP mode
+
+By default the server talks MCP over stdio. Set `MCP_HTTP_PORT` (or pass `--http <port>`) to serve [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http) instead, for example from a container that MCP clients reach over the network:
+
+| Variable | Meaning |
+|---|---|
+| `MCP_HTTP_PORT` | Port to listen on. `--http <port>` overrides it; other command-line arguments are ignored. `0` picks a free port. |
+| `MCP_HTTP_HOST` | Address to listen on (default `0.0.0.0`). |
+| `MCP_HTTP_TOKEN` | Optional. When set, every request to `/mcp` must carry `Authorization: Bearer <token>`; otherwise the server answers 401. |
+
+- The MCP endpoint is `/mcp` (POST, GET for the SSE stream, DELETE to end a session). `GET /healthz` answers `200 ok` without a token.
+- Sessions are stateful: each `initialize` request gets its own session (`mcp-session-id` header) and server instance, and several sessions can run at once. All sessions of one process share one Dataverse client, so the environment, the solution context, the sign-in and the pac profile are the same for all of them.
+- Logs go to stderr; the server writes nothing to stdout.
+- The startup line on stderr names the address, for example `Dataverse MCP server listening on http://0.0.0.0:8080/mcp (Streamable HTTP, bearer token required)`.
+
+```bash
+DATAVERSE_AUTH_MODE=client_secret DATAVERSE_URL=https://yourorg.crm.dynamics.com DATAVERSE_CLIENT_ID=... DATAVERSE_CLIENT_SECRET=... DATAVERSE_TENANT_ID=... MCP_HTTP_PORT=8080 MCP_HTTP_TOKEN=... node build/index.js
+```
+
+A Claude Code MCP configuration for such a server:
+
+```json
+{
+  "mcpServers": {
+    "dataverse": {
+      "type": "http",
+      "url": "http://dataverse:8080/mcp",
+      "headers": { "Authorization": "Bearer ${DATAVERSE_MCP_TOKEN}" }
     }
   }
 }

@@ -15,8 +15,8 @@ export function makeTempDir(prefix = 'dvmcp-test-') {
 }
 
 /** `home` may be prepared by the test (e.g. with cached tokens); it is deleted on close. */
-export function startServer({ cwd, env = {}, home = makeTempDir('dvmcp-home-') }) {
-  const child = spawn(process.execPath, [serverPath], {
+export function startServer({ cwd, env = {}, home = makeTempDir('dvmcp-home-'), args = [] }) {
+  const child = spawn(process.execPath, [serverPath, ...args], {
     cwd,
     env: {
       PATH: process.env.PATH,
