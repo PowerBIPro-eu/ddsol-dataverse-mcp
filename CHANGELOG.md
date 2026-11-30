@@ -5,6 +5,16 @@ All notable changes to the Dataverse MCP Server project will be documented in th
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.48]
+
+### Added
+- **Streamable HTTP transport.** With `MCP_HTTP_PORT` set (or `--http <port>`), the server serves MCP over Streamable HTTP on `0.0.0.0:<port>` (`MCP_HTTP_HOST` changes the address) instead of stdio, which stays the default. The endpoint is `/mcp`; `GET /healthz` answers `200 ok`. Sessions are stateful, as in the MCP SDK's example: each `initialize` request gets its own transport and server instance, later requests are routed by the `mcp-session-id` header, GET (SSE) and DELETE are handled, and closed sessions are removed. Several sessions run at once and share one Dataverse client. With `MCP_HTTP_TOKEN` set, every request to `/mcp` must carry `Authorization: Bearer <token>`, otherwise the answer is 401. Other command-line arguments are still ignored. Logs go to stderr only. No new runtime dependency.
+- `sync_solution`: brings a Dataverse solution into the working folder with the Power Platform CLI. `mode: auto` (default) runs `pac solution sync --solution-folder <folder>` when the folder holds a solution project (a `.cdsproj`, `src/Other/Solution.xml` or `Other/Solution.xml`) and `pac solution clone --name <solution> --outputDirectory <parent>` otherwise; `clone` and `sync` force one of them. The solution defaults to the solution context, the folder to `Solutions/<solution>`; absolute paths, paths that leave the working folder and symbolic links out of it are refused, and a clone must land in a folder named after the solution. With `DATAVERSE_AUTH_MODE=client_secret` the server creates and selects its own pac profile `ddsol-mcp` for the active environment once per process, and again when the environment changes; other modes use the pac profile already selected. pac runs through `execFile` without a shell, one command at a time, with a timeout (default 10 minutes). The result holds the command, exit code, folder and the last 60 lines of output, with the client secret replaced by `***` there and in the log. The files are not committed; the host that runs the server commits them.
+- Unit tests for the HTTP mode (parallel sessions, `/healthz`, the bearer token, ignored arguments) and for `sync_solution`'s decisions, folder checks and redaction, with pac replaced by a fake. The real pac commands are not covered by the tests.
+
+### Changed
+- `src/index.ts` only reads the configuration and picks the transport; `createDataverseMcpServer` in `src/server.ts` builds a fully registered server around a shared `DataverseClient` and `SolutionSync`.
+
 ## [0.2.47]
 
 ### Added
