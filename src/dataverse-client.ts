@@ -525,6 +525,32 @@ export class DataverseClient {
     await this.sendSolutionAware('delete', endpoint);
   }
 
+  /**
+   * A write to the Web API with an explicit solution: MSCRM.SolutionUniqueName is the given
+   * solution, not the session's solution context. Returns the response headers too, so a
+   * create can read the new row's id from OData-EntityId.
+   */
+  async writeInSolution<T = any>(
+    method: 'post' | 'patch' | 'delete',
+    endpoint: string,
+    solutionUniqueName: string,
+    data?: any
+  ): Promise<{ data: T; headers: Record<string, string> }> {
+    const response = await this.httpClient.request<T>({
+      method,
+      url: endpoint,
+      data,
+      headers: { ...this.getMetadataHeaders(), 'MSCRM.SolutionUniqueName': solutionUniqueName }
+    });
+    const headers: Record<string, string> = {};
+    for (const [name, value] of Object.entries(response.headers ?? {})) {
+      if (value !== undefined && value !== null) {
+        headers[name.toLowerCase()] = String(value);
+      }
+    }
+    return { data: response.data, headers };
+  }
+
   // Action-specific method for calling Dataverse actions
   async callAction<T = any>(actionName: string, data?: any): Promise<T> {
     // Actions should be called with Microsoft.Dynamics.CRM prefix for bound actions
