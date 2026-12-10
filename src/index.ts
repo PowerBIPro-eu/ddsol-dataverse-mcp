@@ -5,6 +5,7 @@ import { DataverseClient } from "./dataverse-client.js";
 import { resolveHttpPort, startHttpServer, MCP_PATH } from "./http-server.js";
 import { createDataverseMcpServer } from "./server.js";
 import { SolutionSync } from "./tools/pac-tools.js";
+import { PluginDeployer } from "./tools/plugin-deploy-tools.js";
 
 // Environment variables for Dataverse authentication
 // DATAVERSE_URL is optional in device mode: it's just the starting environment;
@@ -44,7 +45,8 @@ const dataverseClient = new DataverseClient({
 const solutionSync = new SolutionSync({
   auth: { authMode: AUTH_MODE, clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, tenantId: TENANT_ID }
 });
-const createServer = () => createDataverseMcpServer({ client: dataverseClient, solutionSync });
+const pluginDeployer = new PluginDeployer();
+const createServer = () => createDataverseMcpServer({ client: dataverseClient, solutionSync, pluginDeployer });
 
 if (httpPort === null) {
   const server = createServer();

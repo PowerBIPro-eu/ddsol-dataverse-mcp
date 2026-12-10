@@ -5,6 +5,28 @@ All notable changes to the Dataverse MCP Server project will be documented in th
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.49]
+
+### Added
+- `deploy_plugins`: registers a plug-in assembly from a registration manifest (JSON) in the working folder: the assembly content, its plug-in types, Custom APIs with request parameters and response properties, steps (message, table, stage, mode, rank, name, description, filtering attributes, async auto-delete) and step images. The same Web API writes the Plugin Registration Tool makes, each with `MSCRM.SolutionUniqueName` (the `solutionUniqueName` input or the solution context).
+  - Plans by default and writes nothing; `apply: true` writes only what differs, then plans again and returns `remainingDifferences`, which is empty when everything landed.
+  - Writes only to environments listed in `DATAVERSE_PLUGIN_DEPLOY_ENVIRONMENTS`; unset, nothing is written. Plans work anywhere.
+  - Refuses an unsigned dll, a dll with another name, plug-in types that are not public non-abstract classes in it, paths outside the working folder, and (unless `allowMissingTypes`) replacing an environment dll that defines types the new one lacks.
+  - Reports what Dataverse cannot update (Custom API binding and function flags, parameter types) as failed instead of changing it; reports steps and images the manifest does not list as `unlisted` and deletes them only with `removeUnlisted`; never changes a step's state, impersonation or configuration.
+  - Steps on no table (`primaryEntity: "none"`, such as Associate) are registered without a message filter.
+  - Webhook and Service Bus steps: a step with `serviceEndpoint` (the endpoint's name) is registered on that existing service endpoint, with filtering attributes and images like any step; `serviceEndpoints` in the manifest owns an endpoint's steps for `removeUnlisted`. Endpoints themselves are never created or changed.
+- `export_plugin_manifest`: the manifest of an assembly as it is registered (types, steps, images, the Custom APIs its types implement, and with `serviceEndpoints` the steps of those webhooks), returned and optionally written into the working folder; notes name what a manifest does not carry.
+- `push_pcf`: `pac pcf push --solution-unique-name <solution> --environment <active environment>` in a PCF project folder of the working folder (with a `.pcfproj` and `node_modules`), through the `sync_solution` pac runner (same profile, queue and redaction); default timeout 20 minutes. Development environments only.
+- `deploy_web_resources`: uploads web resource files from the working folder, updating by unique name or creating with the type from the extension, in the solution; publishes only the changed ones (`PublishXml`) and reads the content back. Plans by default; development environments only.
+- `invoke_custom_api`: runs a Custom API by unique name (action as POST, function as GET with parameter aliases, bound to a row or an entity set when it is) and returns its response properties, to check what a deployed plug-in does.
+- `src/tools/assembly-metadata.ts`: reads a .NET assembly's name, version, culture, public key token and types from its ECMA-335 metadata, without .NET. Checked against `System.Reflection.Metadata` on three real plug-in and Custom API assemblies (370, 586 and 428 types).
+- `DataverseClient.writeInSolution` for writes with an explicit solution and the response headers.
+- Unit tests with an in-memory Dataverse and a small signed fixture assembly (`test/fixtures/DDSol.DeployTest.Plugins.dll`, source in `test/fixtures/deploytest-plugin`).
+
+### Checked live
+- In a development environment: create, no-op re-run, update of filtering attributes, image attributes and descriptions, a refused parameter type change, removal with `removeUnlisted`, an assembly content update, and a webhook step (create, filtering and image update, export, removal), a web resource (create, update, publish, read-back, unchanged re-run) and a PCF control pushed with `pac pcf push` (113 s; the control landed in the solution, no `PowerAppsTools_` solution); the Custom API answered with the new code, and the components were in the solution. Everything was removed afterwards.
+- In DDSOL_DEV (plans only): the QA and Decision Point manifests of DDSol IS and an exported manifest of all of `DDSol.IS.Plugins` (37 types, 59 steps, 32 images) plan as unchanged.
+
 ## [0.2.48]
 
 ### Added

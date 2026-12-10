@@ -184,6 +184,14 @@ import {
   SolutionSync,
   syncSolutionTool
 } from "./tools/pac-tools.js";
+import {
+  PluginDeployer,
+  deployPluginsTool,
+  exportPluginManifestTool,
+  invokeCustomApiTool,
+  pushPcfTool,
+  deployWebResourcesTool
+} from "./tools/plugin-deploy-tools.js";
 
 // Name and version come from package.json (next to build/ in the published package), so the
 // handshake always reports the build that is running.
@@ -192,6 +200,8 @@ const packageJson = createRequire(import.meta.url)("../package.json") as { name:
 export interface ServerDependencies {
   client: DataverseClient;
   solutionSync: SolutionSync;
+  /** Optional so existing callers keep working; a default deployer reads DATAVERSE_PLUGIN_DEPLOY_ENVIRONMENTS. */
+  pluginDeployer?: PluginDeployer;
 }
 
 /**
@@ -199,7 +209,7 @@ export interface ServerDependencies {
  * Every server shares the dependencies passed in, so sessions see the same environment,
  * solution context, sign-in and pac profile.
  */
-export function createDataverseMcpServer({ client, solutionSync }: ServerDependencies): McpServer {
+export function createDataverseMcpServer({ client, solutionSync, pluginDeployer }: ServerDependencies): McpServer {
   const server = new McpServer({
     name: packageJson.name,
     version: packageJson.version
@@ -394,6 +404,14 @@ export function createDataverseMcpServer({ client, solutionSync }: ServerDepende
 
   // Register the pac-based solution sync tool
   syncSolutionTool(server, client, solutionSync);
+
+  // Register the plug-in and Custom API deployment tool
+  const deployer = pluginDeployer ?? new PluginDeployer();
+  deployPluginsTool(server, client, deployer);
+  exportPluginManifestTool(server, client, deployer);
+  invokeCustomApiTool(server, client);
+  pushPcfTool(server, client, solutionSync, deployer);
+  deployWebResourcesTool(server, client, deployer);
 
   return server;
 }

@@ -13,6 +13,7 @@ import { DataverseClient } from "../dataverse-client.js";
 
 export const PAC_PROFILE_NAME = "ddsol-mcp";
 export const DEFAULT_PAC_TIMEOUT_MINUTES = 10;
+export const DEFAULT_PCF_TIMEOUT_MINUTES = 20;
 const OUTPUT_TAIL_LINES = 60;
 const REDACTED = "***";
 const solutionNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -85,6 +86,29 @@ export function formatCommand(file: string, args: string[], secrets: Array<strin
 export function tailLines(text: string, count: number = OUTPUT_TAIL_LINES): string {
   const lines = text.replace(/\r\n?/g, "\n").replace(/\s+$/, "").split("\n");
   return lines.slice(-count).join("\n");
+}
+
+/**
+ * A file inside the working folder: `requested` relative to `base` (default the working folder).
+ * Absolute paths, paths that leave the working folder and symbolic links that point out of it
+ * are refused.
+ */
+export function resolveFileInWorkDir(workDir: string, requested: string, label: string, base?: string): ResolvedFolder {
+  const value = requested.trim();
+  if (!value) {
+    throw new Error(`${label} is empty.`);
+  }
+  if (path.isAbsolute(value) || path.win32.isAbsolute(value) || /^[A-Za-z]:/.test(value)) {
+    throw new Error(`${label} must be relative to the working folder; '${value}' is an absolute path.`);
+  }
+  const root = path.resolve(workDir);
+  const absolute = path.resolve(base ?? root, value);
+  const relative = path.relative(root, absolute);
+  if (!relative || isOutside(relative)) {
+    throw new Error(`${label} '${value}' leaves the working folder.`);
+  }
+  assertRealPathInside(root, absolute, value);
+  return { relative: relative.split(path.sep).join("/"), absolute };
 }
 
 function isOutside(relative: string): boolean {
@@ -244,6 +268,28 @@ export interface SyncResult {
   output?: string;
 }
 
+export interface PcfPushRequest {
+  /** The PCF project folder (with the .pcfproj), relative to the working folder. */
+  folder: string;
+  solutionUniqueName: string;
+  environmentUrl: string;
+  incremental?: boolean;
+  timeoutMinutes?: number;
+}
+
+export interface PcfPushResult {
+  ok: boolean;
+  folder?: string;
+  solutionUniqueName: string;
+  environment: string | null;
+  authProfile: string;
+  authSteps?: PacStep[];
+  command?: string;
+  exitCode?: number | null;
+  error?: string;
+  output?: string;
+}
+
 class PacStepError extends Error {
   constructor(message: string, readonly step: PacStep, readonly output: string) {
     super(message);
@@ -384,10 +430,79 @@ export class SolutionSync {
     return steps;
   }
 
-  private async runPac(args: string[], timeoutMs: number): Promise<{ step: PacStep; output: string; errorCode?: string }> {
+  /**
+   * pac pcf push for a PCF project folder inside the working folder, with the same pac profile,
+   * queue and redaction as sync_solution. The control is added to the given solution (never to a
+   * temporary PowerAppsTools_ solution) in the given environment.
+   */
+  pushPcf(request: PcfPushRequest): Promise<PcfPushResult> {
+    const result = this.queue.then(() => this.pushPcfNow(request));
+    this.queue = result.catch(() => undefined);
+    return result;
+  }
+
+  private async pushPcfNow(request: PcfPushRequest): Promise<PcfPushResult> {
+    const environment = request.environmentUrl || null;
+    const result: PcfPushResult = {
+      ok: false,
+      solutionUniqueName: request.solutionUniqueName,
+      environment,
+      authProfile: this.usesOwnProfile ? PAC_PROFILE_NAME : "the pac profile already selected (not created by this server)"
+    };
+    const timeoutMs = Math.round((request.timeoutMinutes ?? DEFAULT_PCF_TIMEOUT_MINUTES) * 60_000);
+    try {
+      if (!environment) {
+        throw new Error("No Dataverse environment is selected.");
+      }
+      if (!solutionNamePattern.test(request.solutionUniqueName)) {
+        throw new Error(`'${request.solutionUniqueName}' is not a solution unique name (letters, digits and underscores, not starting with a digit).`);
+      }
+      const folder = resolveFileInWorkDir(this.workDir, request.folder, "folder");
+      result.folder = folder.relative;
+      let entries: string[];
+      try {
+        entries = fs.readdirSync(folder.absolute);
+      } catch {
+        throw new Error(`${folder.relative} is not a folder in the working folder.`);
+      }
+      const project = entries.find((name) => name.toLowerCase().endsWith(".pcfproj"));
+      if (!project) {
+        throw new Error(`${folder.relative} holds no .pcfproj; give the folder of the PCF project.`);
+      }
+      if (!entries.includes("node_modules")) {
+        throw new Error(`${folder.relative} has no node_modules; run 'npm ci' (or 'npm install') in it first, then push.`);
+      }
+      if (this.usesOwnProfile) {
+        result.authSteps = await this.ensureProfile(environment, timeoutMs);
+      }
+      const args = ["pcf", "push", "--solution-unique-name", request.solutionUniqueName, "--environment", environment];
+      if (request.incremental) {
+        args.push("--incremental");
+      }
+      const run = await this.runPac(args, timeoutMs, folder.absolute);
+      result.command = run.step.command;
+      result.exitCode = run.step.exitCode;
+      result.output = run.output;
+      if (run.step.exitCode !== 0) {
+        throw new Error(this.failureMessage(run.step, run.errorCode));
+      }
+      result.ok = true;
+      return result;
+    } catch (error) {
+      if (error instanceof PacStepError) {
+        result.command = error.step.command;
+        result.exitCode = error.step.exitCode;
+        result.output = error.output;
+      }
+      result.error = redactSecrets(error instanceof Error ? error.message : String(error), this.secrets);
+      return result;
+    }
+  }
+
+  private async runPac(args: string[], timeoutMs: number, cwd?: string): Promise<{ step: PacStep; output: string; errorCode?: string }> {
     const command = formatCommand(this.pac, args, this.secrets);
     this.log(`sync_solution: ${command}`);
-    const result = await this.exec(this.pac, args, { cwd: this.workDir, env: this.env, timeoutMs });
+    const result = await this.exec(this.pac, args, { cwd: cwd ?? this.workDir, env: this.env, timeoutMs });
     const combined = [result.stdout, result.stderr].filter((part) => part && part.trim()).join("\n");
     const output = redactSecrets(tailLines(combined), this.secrets);
     this.log(`sync_solution: exit code ${result.exitCode ?? result.errorCode}`);

@@ -31,6 +31,8 @@ A Model Context Protocol (MCP) server for Microsoft Dataverse that enables schem
 ✅ **Model-Driven App Components** - List, add and remove the tables, forms, views, charts, site map and business process flows of a model-driven app, validate it and publish it
 
 ✅ **Solution Sync with pac** - Clone or sync a Dataverse solution into the working folder with the Power Platform CLI (`sync_solution`)
+✅ **Plug-in and Custom API Deployment** - Register a plug-in assembly, its types, steps, images, webhook steps and Custom APIs in a development environment from a manifest, and export that manifest from what is registered (`deploy_plugins`, `export_plugin_manifest`, `invoke_custom_api`)
+✅ **PCF and Web Resource Deployment** - Push a PCF control into its solution with pac, and upload and publish web resources (`push_pcf`, `deploy_web_resources`)
 
 ✅ **Stdio or Streamable HTTP** - Runs over stdio by default, or as a Streamable HTTP server with parallel sessions and an optional bearer token (`MCP_HTTP_PORT`)
 
@@ -63,6 +65,7 @@ A Model Context Protocol (MCP) server for Microsoft Dataverse that enables schem
   - [Example: XYZ Organization Setup](#example-xyz-organization-setup)
   - [Project Solution Context (`.dataverse-mcp`)](#project-solution-context-dataverse-mcp)
   - [Solution Sync with pac (`sync_solution`)](#solution-sync-with-pac-sync_solution)
+  - [Plug-in and Custom API Deployment (`deploy_plugins`)](#plug-in-and-custom-api-deployment-deploy_plugins)
 - [Supported Column Types](#supported-column-types)
   - [Column Type Details](#column-type-details)
   - [Tested Column Scenarios](#tested-column-scenarios)
@@ -202,6 +205,11 @@ This MCP server provides comprehensive tools for Dataverse schema management:
 - **get_solution_context** ✅ **Fully Tested** - **Get Solution Context**: Retrieves the currently active solution context information. Use this to check which solution is currently set for metadata operations and to verify the customization prefix being used for new components.
 - **clear_solution_context** ✅ **Fully Tested** - **Clear Solution Context**: Clears the currently active solution context. After clearing, metadata operations will not be associated with any specific solution. Use this when you want to work without a solution context or before switching to a different solution.
 - **sync_solution** - **Sync Dataverse Solution to the Working Folder**: Brings a solution into the working folder with the Power Platform CLI: `pac solution sync` when the folder already holds a solution project, otherwise `pac solution clone`. The files land in the working folder and are not committed; whoever runs the server commits them. See [Solution Sync with pac](#solution-sync-with-pac-sync_solution).
+- **deploy_plugins** - **Deploy Plug-ins and Custom APIs to a Development Environment**: Registers a plug-in assembly from a manifest: content, plug-in types, Custom APIs with parameters and properties, steps and step images. Plans by default; `apply: true` writes and reads back. Development environments only (`DATAVERSE_PLUGIN_DEPLOY_ENVIRONMENTS`). See [Plug-in and Custom API Deployment](#plug-in-and-custom-api-deployment-deploy_plugins).
+- **export_plugin_manifest** - **Export a Plug-in Registration Manifest**: The manifest of an assembly as it is registered, to start one or to compare. Read-only in Dataverse; can write the manifest into the working folder.
+- **push_pcf** - **Push a PCF Control to a Development Environment**: `pac pcf push --solution-unique-name <solution> --environment <active environment>` in a PCF project folder of the working folder, with the same pac profile as `sync_solution`. Development environments only.
+- **deploy_web_resources** - **Deploy Web Resources to a Development Environment**: Uploads web resource files (updates by name, creates missing ones in the solution), publishes only those, reads back. Plans by default. Development environments only.
+- **invoke_custom_api** - **Invoke a Custom API**: Runs a Custom API by unique name and returns its response properties (actions as POST, functions as GET, bound ones through their row or entity set). Its plug-in runs with all its effects.
 
 ### Security Role Operations
 - **create_dataverse_role** ✅ **Fully Tested** - **Create Dataverse Security Role**: Creates a new security role in Dataverse to define permissions and access levels for users and teams. Security roles control what users can see and do within the system. Use this to establish custom permission sets for different user types or job functions.
@@ -397,6 +405,61 @@ Earlier versions recommended git-ignoring `.dataverse-mcp` and wrote a `lastUpda
 - **Authentication.** With `DATAVERSE_AUTH_MODE=client_secret` the server creates its own pac profile `ddsol-mcp` for the active environment once per process (`pac auth delete`, `pac auth create --applicationId … --clientSecret … --tenant … --environment …`, `pac auth select`) and creates it again when the environment changes. pac accepts the client secret only as an argument; the secret is replaced by `***` in everything the tool returns or logs. In other authentication modes pac uses the profile already selected (`pac auth create` once, yourself).
 - pac runs without a shell, one command line at a time per server process, with the server's environment variables.
 - The result names the command (secret redacted), its exit code, the folder and the last 60 lines of pac's output. A missing `pac` is reported as such.
+
+### Plug-in and Custom API Deployment (`deploy_plugins`)
+
+`deploy_plugins` makes the Web API writes the Plugin Registration Tool makes (`pluginassemblies`, `plugintypes`, `customapis`, `customapirequestparameters`, `customapiresponseproperties`, `sdkmessageprocessingsteps`, `sdkmessageprocessingstepimages`), from a registration manifest in the working folder. Every write carries `MSCRM.SolutionUniqueName`, so new components land in the solution and its export carries them on. The server needs no .NET: the dll's name, version, culture, public key token and types are read from its metadata (ECMA-335); nothing is loaded or run. Build the dll first, where the working folder is shared.
+
+| Input | Default | Meaning |
+|---|---|---|
+| `manifestPath` | (required) | The manifest, relative to the working folder. |
+| `assemblyPath` | `assembly.path` of the manifest, relative to the manifest | The built dll, relative to the working folder. |
+| `solutionUniqueName` | the solution context | The unmanaged solution that receives new components. |
+| `apply` | `false` | `false`: read the environment and return the plan; nothing is written. `true`: deploy, then read everything back. |
+| `removeUnlisted` | `false` | Delete steps (with their images) of the listed plug-in types that the manifest does not list, and unlisted images of listed steps. Never Custom APIs, plug-in types or the assembly. |
+| `allowMissingTypes` | `false` | Replace the assembly although the dll in the environment defines types the new dll lacks. |
+
+- **Development environments only.** `apply: true` writes only when the active environment's host is listed in `DATAVERSE_PLUGIN_DEPLOY_ENVIRONMENTS` (hosts or URLs, separated by commas; `org.api.crm4.dynamics.com` and `org.crm4.dynamics.com` are the same). Unset, nothing is written anywhere. A plan works in any environment.
+- **Idempotent.** The assembly is matched by name, plug-in types by type name, Custom APIs and their parameters by unique name, steps by plug-in type, message and table, images by name. Only what differs is written; a second run reports everything `unchanged`. After an applied run the tool plans again and returns `remainingDifferences`, which must be empty.
+- **Safety checks.** The dll must be strong-named, carry the manifest's assembly name and define every listed plug-in type as a public, non-abstract class. Before the assembly content is replaced, the dll registered in the environment is read: when it defines a type the new dll lacks, the environment runs code from another branch and the run stops (a plan reports it and goes on). A change of the assembly's major.minor version is warned about: Dataverse treats it as a new assembly.
+- **What Dataverse cannot update** is reported as `failed`, never changed: a Custom API's binding, bound table, function flag, step type and workflow flag, and a parameter's or property's type, table and optional flag. Delete and re-create those by hand.
+- **Steps.** `stage` 10, 20 or 40; asynchronous steps must be 40. `primaryEntity` `none` registers a step on no table (Associate, Disassociate), without a message filter. When `name` or `rank` are left out, an existing step keeps its own and a new one gets `<type>: <message> of <table>` and rank 1. A step's enabled or disabled state, its impersonation and its configuration are never changed (the result warns about disabled and impersonating steps).
+- **Webhook and Service Bus steps.** A step with `serviceEndpoint` (the endpoint's name) instead of `pluginType` is registered on that service endpoint, which must already exist (it holds a URL and a key; the tool never creates or changes endpoints). List endpoints in `serviceEndpoints` to own their steps for `removeUnlisted` even when the manifest has none left. `export_plugin_manifest` takes `serviceEndpoints` to include their steps.
+- **Images.** Matched by name; an update sends every field and the link to the step, because Dataverse refuses a partial update of a step image ("An unexpected error occurred."). The message property is `id` for Create and `Target` otherwise. A Create step has no Pre Image, a Delete step no Post Image.
+- Plug-in registrations take effect at once; no publish is needed. One deployment runs at a time per server process.
+
+Manifest:
+
+```json
+{
+  "assembly": { "name": "Contoso.Plugins", "path": "bin/Release/net462/Contoso.Plugins.dll", "isolationMode": "Sandbox", "sourceType": "Database" },
+  "pluginTypes": [ { "typeName": "Contoso.Plugins.AccountPreOperationPlugin" }, { "typeName": "Contoso.Plugins.RecalculateApi" } ],
+  "customApis": [ {
+    "uniqueName": "cnt_Recalculate", "displayName": "Recalculate", "description": "Recalculates an account.",
+    "pluginType": "Contoso.Plugins.RecalculateApi", "bindingType": "Entity", "boundEntityLogicalName": "account",
+    "isFunction": false, "isPrivate": false, "allowedCustomProcessingStepType": "None",
+    "requestParameters": [ { "uniqueName": "cnt_Force", "type": "Boolean", "isOptional": true } ],
+    "responseProperties": [ { "uniqueName": "cnt_Total", "type": "Money" } ]
+  } ],
+  "steps": [ {
+    "id": "A1", "pluginType": "Contoso.Plugins.AccountPreOperationPlugin", "message": "Update", "primaryEntity": "account",
+    "stage": 20, "mode": "Synchronous", "rank": 10, "filteringAttributes": [ "ownerid" ],
+    "images": [ { "name": "PreImage", "entityAlias": "PreImage", "imageType": "PreImage", "attributes": [ "ownerid", "statecode" ] } ]
+  } ]
+}
+```
+
+Values: `isolationMode` None/Sandbox/External; `sourceType` Database/Disk/Normal/AzureWebApp/FileStore; `mode` Synchronous/Asynchronous; `imageType` PreImage/PostImage/Both; `bindingType` Global/Entity/EntityCollection; `allowedCustomProcessingStepType` None/AsyncOnly/SyncAndAsync; parameter `type` Boolean, DateTime, Decimal, Entity, EntityCollection, EntityReference, Float, Integer, Money, Picklist, String, StringArray, Guid. Optional on a step: `name`, `description`, `rank`, `asyncAutoDelete`.
+
+### PCF controls and web resources (`push_pcf`, `deploy_web_resources`)
+
+- `push_pcf` (`folder`, optional `solutionUniqueName`, `incremental`, `timeoutMinutes`, default 20) runs `pac pcf push --solution-unique-name <solution> --environment <active environment>` with the project folder as working directory, through the same pac runner as `sync_solution`: the server's own profile `ddsol-mcp` with client-secret authentication (otherwise the selected profile), one pac command at a time, the secret redacted. The folder must hold a `.pcfproj` and `node_modules` (run `npm ci` first); pac builds the control with npm and MSBuild, so the server's host needs .NET, npm and NuGet access. Bump the control version in `ControlManifest.Input.xml` before each push, or forms keep the old bundle. The control is added to the solution, never to a temporary `PowerAppsTools_<prefix>` solution.
+- `deploy_web_resources` (`webResources: [{ path, name, displayName?, description? }]`, optional `solutionUniqueName`, `apply`) matches web resources by unique name (with the publisher prefix), updates content (and the display name or description when given) that differs, creates missing ones with the type taken from the file extension (`.js`, `.html`, `.css`, `.xml`, `.png`, `.jpg`, `.gif`, `.svg`, `.ico`, `.xsl`, `.resx`, `.xap`) and the solution header, publishes only the changed ones with `PublishXml`, and reads their content back.
+- Both write only to environments in `DATAVERSE_PLUGIN_DEPLOY_ENVIRONMENTS`.
+
+`invoke_custom_api` runs a Custom API (`uniqueName`, `parameters` as Web API values, `entitySetName` and `recordId` when it is bound) and returns its response properties. Plug-in traces can be read with `query_dataverse_records` on `plugintracelogs` when the environment logs them.
+
+`export_plugin_manifest` returns the manifest of an assembly as registered (`assemblyName`; optional `assemblyPath` to write into it, `outputPath` to save it in the working folder, `overwrite`). Its notes list what a manifest does not carry: disabled steps, impersonation and step configuration.
 
 ## Supported Column Types
 
